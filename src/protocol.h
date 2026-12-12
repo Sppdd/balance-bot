@@ -7,7 +7,7 @@
 
 #define PLANT_NAME "balance-bot/plant"  /* name_attach(): the controller sends motor commands here */
 #define IMU_PATH   "/dev/imu"           /* the plant's resource manager: read() one tilt sample */
-#define HTTP_PORT  8790                 /* qMora forwards this target port to the Mac */
+#define HTTP_PORT  8790                 /* forward this target port to the host to see the dashboard */
 
 /* Priorities, 1-255, highest ready thread runs. Ordinary programs and sshd run at 10. */
 #define PRIO_PHYSICS     60  /* the world itself must never stall */
@@ -16,6 +16,7 @@
 #define PRIO_HTTP        12  /* the dashboard */
 #define PRIO_AI_LOAD      9  /* the "AI vision" job: below normal programs, so the shell stays usable */
 #define PRIO_CTRL_LOW     8  /* the mistake: one step below the AI job */
+#define PRIO_MOTOR_FIXED  5  /* the motor service when priority inheritance is turned off */
 
 /* read(/dev/imu) returns one of these, blocking until the next physics step. */
 typedef struct {
@@ -35,6 +36,9 @@ typedef struct {
 
 typedef struct {
     int32_t priority;  /* the priority the plant wants the controller to run at */
+    int32_t pid;       /* the plant's process ID, for ConnectAttach() to chid */
+    int32_t chid;      /* where to send the next command: 0 = PLANT_NAME (priority inheritance),
+                          else the plant's _NTO_CHF_FIXED_PRIORITY channel */
 } motor_reply;
 
 #endif

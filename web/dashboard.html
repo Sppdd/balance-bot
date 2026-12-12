@@ -73,6 +73,7 @@
       <button data-a="shove_right">Shove ⟶</button>
       <button id="b-load" class="wide">Start AI vision load</button>
       <button id="b-prio" class="wide">Demote controller to priority 8</button>
+      <button id="b-inherit" class="wide">Turn off priority inheritance</button>
       <button data-a="kill" class="danger">Kill controller</button>
       <button data-a="reset">Stand up</button>
     </div>
@@ -103,6 +104,7 @@ async function send(a) { try { state = await (await fetch('/cmd?a=' + a)).json()
 document.querySelectorAll('button[data-a]').forEach(b => b.onclick = () => send(b.dataset.a));
 $('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
 $('b-prio').onclick = () => send(state && state.prio === 40 ? 'prio_low' : 'prio_high');
+$('b-inherit').onclick = () => send(state && state.inherit ? 'inherit_off' : 'inherit_on');
 
 async function poll() {
   try {
@@ -180,7 +182,7 @@ function render() {
   const s = state; if (!s) return;
   const high = s.prio === 40;
   $('prio').textContent = s.prio; $('prio').className = 'v ' + (high ? 'ok' : 'bad');
-  $('prio-n').textContent = high ? 'above the AI job (9)' : 'below the AI job (9)';
+  $('prio-n').textContent = (high ? 'above' : 'below') + ' the AI job (9) · motor service ' + (s.inherit ? 'inherits it' : 'fixed at 5');
   $('load').textContent = s.load ? 'ON' : 'off'; $('load').className = 'v ' + (s.load ? 'warn' : '');
   $('load-n').textContent = s.load ? `${s.ncpu} CPUs saturated at priority 9` : `${s.ncpu} CPUs available`;
   const lat = s.wavg < 0 ? null : s.wlat;
@@ -196,13 +198,19 @@ function render() {
   $('b-load').classList.toggle('on', !!s.load);
   $('b-prio').textContent = high ? 'Demote controller to priority 8' : 'Restore controller to priority 40';
   $('b-prio').classList.toggle('on', !high);
+  $('b-inherit').textContent = s.inherit ? 'Turn off priority inheritance' : 'Turn priority inheritance back on';
+  $('b-inherit').classList.toggle('on', !s.inherit);
 
-  const starved = s.load && !high, story = $('story');
-  story.className = starved || s.fallen ? 'bad' : '';
-  story.textContent = starved
+  const starved = s.load && !high, blocked = s.load && high && !s.inherit, story = $('story');
+  story.className = starved || blocked || s.fallen ? 'bad' : '';
+  story.textContent = blocked
+    ? 'The controller runs at priority 40, yet the robot falls. Its motor commands now go to a service on a fixed-priority channel (_NTO_CHF_FIXED_PRIORITY) that stays at 5, below the AI job. A critical task is only as fast as the services it waits on. With priority inheritance, QNX runs the service at its caller\'s priority.'
+    : starved
     ? 'The controller (8) now ranks below the AI job (9) that fills every CPU. QNX always runs the highest-priority ready thread, so the balance loop never gets the CPU, the motor watchdog cuts power, and the robot falls.'
     : s.load
     ? 'Every CPU is busy with the AI job, yet the balance loop answers each 1 ms sample within microseconds: at priority 40 it preempts the AI job the instant a sample arrives.'
+    : !s.inherit
+    ? 'Priority inheritance is off: the motor service keeps a fixed priority 5 whoever calls it. Nothing busy outranks it yet, so the robot still balances. Start the AI load.'
     : !high
     ? 'The controller runs at priority 8. Nothing busy outranks it yet, so it still balances. Start the AI load to see what a wrong priority costs.'
     : 'The plant publishes a tilt sample on /dev/imu every millisecond; the controller reads it, computes the motor force and sends it back by QNX message passing.';

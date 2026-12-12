@@ -1,5 +1,5 @@
-# Builds for QNX 8.0 on 64-bit ARM (aarch64le) with qcc. qMora runs this inside its Linux
-# build container, where the QNX SDP lives.
+# Builds for QNX 8.0 on 64-bit ARM (aarch64le) with qcc from the QNX SDP
+# (source ~/qnx800/qnxsdp-env.sh first).
 CC       = qcc -Vgcc_ntoaarch64le
 CFLAGS   = -Wall -O2 -g
 LDLIBS   = -lm -lsocket

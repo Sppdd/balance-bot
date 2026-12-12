@@ -1,6 +1,7 @@
 /* controller: the balance loop. Blocks on read(/dev/imu) until the plant publishes a sample,
- * computes the motor force and sends it with MsgSend. The reply says which priority to run at,
- * so the dashboard can demote it below the AI job and show what happens. */
+ * computes the motor force and sends it with MsgSend. The reply says which priority to run at
+ * and which channel to use next: the named one (priority inheritance) or the plant's
+ * fixed-priority one, so the dashboard can show what each choice costs. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -24,6 +25,7 @@ int main(void) {
         if (fd == -1 || coid == -1) usleep(10000);
     }
     if (fd == -1 || coid == -1) { perror("controller: cannot reach the plant"); return 1; }
+    int chid = 0, fixed_coid = -1, send_coid = coid;  /* chid 0: the named channel */
 
     for (;;) {
         imu_sample s;
@@ -31,10 +33,18 @@ int main(void) {
         bot_state est = { s.x, s.xd, s.th, s.thd };
         motor_cmd cmd = { .type = MOTOR_CMD, .seq = s.seq, .force = bot_control(&est) };
         motor_reply reply;
-        if (MsgSend(coid, &cmd, sizeof cmd, &reply, sizeof reply) == -1) { perror("controller: MsgSend"); return 1; }
+        if (MsgSend(send_coid, &cmd, sizeof cmd, &reply, sizeof reply) == -1) { perror("controller: MsgSend"); return 1; }
         if (reply.priority != prio && reply.priority > 0) {
             prio = reply.priority;
             pthread_setschedprio(pthread_self(), prio);
+        }
+        if (reply.chid != chid) {  /* the plant moved the motor service to another channel */
+            if (reply.chid && fixed_coid == -1)
+                fixed_coid = ConnectAttach(0, reply.pid, reply.chid, _NTO_SIDE_CHANNEL, 0);
+            if (!reply.chid || fixed_coid != -1) {
+                chid = reply.chid;
+                send_coid = chid ? fixed_coid : coid;
+            }
         }
     }
 }

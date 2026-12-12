@@ -5,6 +5,8 @@
  *   motor      name_attach() channel: the controller's MsgSend carries the force; the reply
  *              tells a freshly started controller which priority to run at (the dashboard
  *              changes a running one directly with SchedSet)
+ *   motor_fixed  the same service on a _NTO_CHF_FIXED_PRIORITY channel at prio 5: what
+ *              happens when the service a critical task depends on does not inherit its priority
  *   supervisor (prio 55)  spawns ./controller and restarts it the moment it dies
  *   http       (prio 12)  the dashboard and its controls on port 8790
  */
@@ -46,6 +48,9 @@ static uint32_t seed = 12345;
 static double force, pending_shove, cps;
 static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
 static int fallen, want_prio = PRIO_CTRL_HIGH;
+static int inherit = 1;               /* 0: motor commands go to the fixed-priority channel */
+static int fixed_chid;
+static pthread_t fixed_tid;
 static int readers[MAX_READERS], nreaders;  /* rcvids of read()s waiting for the next sample */
 static pid_t ctrl_pid, load_pid;
 static uint64_t ctrl_died_at;
@@ -132,7 +137,32 @@ static int imu_read(resmgr_context_t *ctp, io_read_t *msg, iofunc_ocb_t *ocb) {
     return _RESMGR_NOREPLY;
 }
 
-/* Motor commands. This thread receives at the sender's priority (priority inheritance). */
+/* Applies one motor command and replies. The reply tells the controller its priority and which
+ * channel to send the next command to. */
+static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_info *info) {
+    uint64_t now = ClockCycles();
+    motor_reply reply = { .pid = getpid() };
+    pthread_mutex_lock(&mtx);
+    force = bot_clamp(cmd->force);
+    if (cmd->seq == seq && last_cmd_seq != seq) {  /* on time: answers the latest sample */
+        double us = (double)(now - published_at) / cps * 1e6;
+        if (us > win_lat_max) win_lat_max = us;
+        win_lat_sum += us;
+        win_n++;
+        last_cmd_seq = seq;
+        if (awaiting_restart && info->pid == ctrl_pid) {
+            last_restart_ms = (double)(now - ctrl_died_at) / cps * 1e3;
+            awaiting_restart = 0;
+        }
+    }
+    reply.priority = want_prio;
+    reply.chid = inherit ? 0 : fixed_chid;
+    pthread_mutex_unlock(&mtx);
+    MsgReply(rcvid, EOK, &reply, sizeof reply);
+}
+
+/* The motor service, normal QNX behaviour: this thread receives at the sender's priority
+ * (priority inheritance), so it is exactly as urgent as the controller that called it. */
 static void *motor(void *arg) {
     name_attach_t *att = arg;
     for (;;) {
@@ -146,25 +176,24 @@ static void *motor(void *arg) {
         }
         if (msg.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
         if (msg.type != MOTOR_CMD) { MsgError(rcvid, ENOSYS); continue; }
+        handle_motor_cmd(rcvid, &msg.cmd, &info);
+    }
+    return NULL;
+}
 
-        uint64_t now = ClockCycles();
-        motor_reply reply;
-        pthread_mutex_lock(&mtx);
-        force = bot_clamp(msg.cmd.force);
-        if (msg.cmd.seq == seq && last_cmd_seq != seq) {  /* on time: answers the latest sample */
-            double us = (double)(now - published_at) / cps * 1e6;
-            if (us > win_lat_max) win_lat_max = us;
-            win_lat_sum += us;
-            win_n++;
-            last_cmd_seq = seq;
-            if (awaiting_restart && info.pid == ctrl_pid) {
-                last_restart_ms = (double)(now - ctrl_died_at) / cps * 1e3;
-                awaiting_restart = 0;
-            }
-        }
-        reply.priority = want_prio;
-        pthread_mutex_unlock(&mtx);
-        MsgReply(rcvid, EOK, &reply, sizeof reply);
+/* The same service on a channel created with _NTO_CHF_FIXED_PRIORITY: this thread keeps its
+ * own priority (PRIO_MOTOR_FIXED, below the AI job) whoever sends to it. The dashboard's
+ * "priority inheritance off" points the controller here. */
+static void *motor_fixed(void *unused) {
+    fixed_tid = pthread_self();
+    for (;;) {
+        motor_cmd msg;
+        struct _msg_info info;
+        int rcvid = MsgReceive(fixed_chid, &msg, sizeof msg, &info);
+        if (rcvid <= 0) continue;
+        if (msg.type != MOTOR_CMD) { MsgError(rcvid, ENOSYS); continue; }
+        handle_motor_cmd(rcvid, &msg, &info);
+        pthread_setschedprio(pthread_self(), PRIO_MOTOR_FIXED);  /* undo a rescue boost, if any */
     }
     return NULL;
 }
@@ -236,12 +265,12 @@ static void send_state(int fd) {
         "{\"t\":%.3f,\"x\":%.4f,\"th\":%.4f,\"force\":%.2f,\"fallen\":%d,\"prio\":%d,"
         "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
         "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
-        "\"upright\":%.1f}",
+        "\"upright\":%.1f,\"inherit\":%d}",
         seq * BOT_DT, body.x, body.th, force, fallen, want_prio,
         (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
         (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
         (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
-        fallen ? 0.0 : (seq - upright_since) * BOT_DT);
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit);
     pthread_mutex_unlock(&mtx);
     respond(fd, "200 OK", "application/json", js, (size_t)n);
 }
@@ -265,6 +294,14 @@ static void command(const char *q) {
         if (ctrl_pid) SchedSet(ctrl_pid, 1, SCHED_NOCHANGE, &param);
     }
     else if (!strcmp(q, "a=kill") && ctrl_pid) kill(ctrl_pid, SIGKILL);
+    else if (!strcmp(q, "a=inherit_off")) inherit = 0;
+    else if (!strcmp(q, "a=inherit_on")) {
+        inherit = 1;
+        /* A command may be stuck in the fixed channel behind the AI job. Lift the fixed thread
+         * once so it replies and the reply sends the controller back; it drops to 5 after. */
+        struct sched_param param = { .sched_priority = PRIO_CTRL_HIGH };
+        if (fixed_tid) SchedSet(0, fixed_tid, SCHED_NOCHANGE, &param);
+    }
     else if (!strcmp(q, "a=reset")) stand_up_locked();
     pthread_mutex_unlock(&mtx);
 }
@@ -331,7 +368,11 @@ int main(void) {
     }
 
     start(physics, PRIO_PHYSICS, NULL);
+    fixed_chid = ChannelCreate(_NTO_CHF_FIXED_PRIORITY);
+    if (fixed_chid == -1) { perror("plant: fixed-priority channel"); return 1; }
+
     start(motor, PRIO_CTRL_HIGH, att);
+    start(motor_fixed, PRIO_MOTOR_FIXED, NULL);
     start(supervisor, PRIO_SUPERVISOR, NULL);
     start(http, PRIO_HTTP, NULL);
     printf("plant: robot running at 1 kHz, %s ready, dashboard on port %d\n", IMU_PATH, HTTP_PORT);
