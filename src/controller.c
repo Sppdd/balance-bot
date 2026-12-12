@@ -1,0 +1,40 @@
+/* controller: the balance loop. Blocks on read(/dev/imu) until the plant publishes a sample,
+ * computes the motor force and sends it with MsgSend. The reply says which priority to run at,
+ * so the dashboard can demote it below the AI job and show what happens. */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/dispatch.h>
+#include <sys/neutrino.h>
+#include "physics.h"
+#include "protocol.h"
+
+int main(void) {
+    int prio = PRIO_CTRL_HIGH;
+    struct sched_param param = { .sched_priority = prio };
+    pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
+
+    int fd = -1, coid = -1;
+    for (int i = 0; i < 100 && (fd == -1 || coid == -1); i++) {  /* the plant may still be starting */
+        if (fd == -1) fd = open(IMU_PATH, O_RDONLY);
+        if (coid == -1) coid = name_open(PLANT_NAME, 0);
+        if (fd == -1 || coid == -1) usleep(10000);
+    }
+    if (fd == -1 || coid == -1) { perror("controller: cannot reach the plant"); return 1; }
+
+    for (;;) {
+        imu_sample s;
+        if (read(fd, &s, sizeof s) != (ssize_t)sizeof s) { perror("controller: read " IMU_PATH); return 1; }
+        bot_state est = { s.x, s.xd, s.th, s.thd };
+        motor_cmd cmd = { .type = MOTOR_CMD, .seq = s.seq, .force = bot_control(&est) };
+        motor_reply reply;
+        if (MsgSend(coid, &cmd, sizeof cmd, &reply, sizeof reply) == -1) { perror("controller: MsgSend"); return 1; }
+        if (reply.priority != prio && reply.priority > 0) {
+            prio = reply.priority;
+            pthread_setschedprio(pthread_self(), prio);
+        }
+    }
+}

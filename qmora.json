@@ -1,0 +1,12 @@
+{
+  "binaries" : [
+    "plant",
+    "controller",
+    "aiload",
+    "dashboard.html"
+  ],
+  "id" : "balance-bot",
+  "name" : "balance-bot",
+  "targetID" : "visual-test",
+  "template" : "hello-qnx"
+}

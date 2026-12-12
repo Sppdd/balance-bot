@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Balance Bot · QNX 8.0</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #262c35; --text: #e6e9ee; --dim: #8b93a1;
+    --ok: #3ecf8e; --warn: #f5a524; --bad: #f04f5a; --accent: #5aa9ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 16px 24px 8px; }
+  h1 { font-size: 20px; margin: 0; font-weight: 600; }
+  .sub { color: var(--dim); }
+  #link { margin-left: auto; font-size: 12px; color: var(--dim); }
+  #link.live::before { content: "● "; color: var(--ok); }
+  #link.down::before { content: "● "; color: var(--bad); }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 16px; padding: 8px 24px 24px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .panel h2 { margin: 0 0 8px; font-size: 12px; font-weight: 600; color: var(--dim);
+              text-transform: uppercase; letter-spacing: .06em; }
+  canvas { width: 100%; display: block; }
+  #story { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #11161c;
+           border-left: 3px solid var(--ok); }
+  #story.bad { border-left-color: var(--bad); }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .tile { background: #11161c; border-radius: 8px; padding: 10px; }
+  .tile .k { font-size: 11px; color: var(--dim); }
+  .tile .v { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tile .n { font-size: 11px; color: var(--dim); }
+  .ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+  button { font: inherit; color: var(--text); background: #222833; border: 1px solid #323a47;
+           border-radius: 8px; padding: 9px 10px; cursor: pointer; }
+  button:hover { background: #2a3240; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.on { border-color: var(--accent); background: #1d2a3b; }
+  button.danger { border-color: #5a2a30; }
+  .wide { grid-column: span 2; }
+  .charts { grid-column: span 2; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .legend { font-size: 11px; color: var(--dim); margin-top: 4px; }
+  @media (max-width: 900px) { main, .charts { grid-template-columns: 1fr; } .charts { grid-column: auto; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Balance Bot</h1>
+  <span class="sub">a balancing robot whose control loop runs on QNX 8.0</span>
+  <span id="link" class="down">connecting</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>The robot</h2>
+    <canvas id="scene" height="300" aria-label="Robot on the floor"></canvas>
+    <div id="story" role="status"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Real-time health</h2>
+    <div class="tiles">
+      <div class="tile"><div class="k">Controller priority</div><div class="v" id="prio">–</div><div class="n" id="prio-n"></div></div>
+      <div class="tile"><div class="k">AI vision load</div><div class="v" id="load">–</div><div class="n" id="load-n"></div></div>
+      <div class="tile"><div class="k">Loop response, worst</div><div class="v" id="lat">–</div><div class="n">last 100 ms, sample to motor</div></div>
+      <div class="tile"><div class="k">Missed 1 ms deadlines</div><div class="v" id="miss">–</div><div class="n" id="miss-n"></div></div>
+      <div class="tile"><div class="k">Controller restarts</div><div class="v" id="rst">–</div><div class="n" id="rst-n"></div></div>
+      <div class="tile"><div class="k">Upright for</div><div class="v" id="up">–</div><div class="n" id="up-n"></div></div>
+    </div>
+    <div class="controls">
+      <button data-a="shove_left">⟵ Shove</button>
+      <button data-a="shove_right">Shove ⟶</button>
+      <button id="b-load" class="wide">Start AI vision load</button>
+      <button id="b-prio" class="wide">Demote controller to priority 8</button>
+      <button data-a="kill" class="danger">Kill controller</button>
+      <button data-a="reset">Stand up</button>
+    </div>
+  </section>
+
+  <div class="charts">
+    <section class="panel">
+      <h2>Tilt</h2>
+      <canvas id="tilt" height="160" aria-label="Tilt over the last 15 seconds"></canvas>
+      <div class="legend">degrees from upright, last 15 s · falls past ±40°</div>
+    </section>
+    <section class="panel">
+      <h2>Control loop timing</h2>
+      <canvas id="timing" height="160" aria-label="Loop response and missed deadlines"></canvas>
+      <div class="legend"><span class="ok">■</span> worst response per 100 ms (µs) &nbsp; <span class="bad">■</span> missed deadlines per 100 ms</div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const HIST = 150;                 // 15 s of 100 ms points
+let state = null, lastWin = -1, lastT = -1;
+const tiltHist = [], latHist = [], missHist = [];
+const push = (a, v) => { a.push(v); if (a.length > HIST) a.shift(); };
+
+async function send(a) { try { state = await (await fetch('/cmd?a=' + a)).json(); render(); } catch {} }
+document.querySelectorAll('button[data-a]').forEach(b => b.onclick = () => send(b.dataset.a));
+$('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
+$('b-prio').onclick = () => send(state && state.prio === 40 ? 'prio_low' : 'prio_high');
+
+async function poll() {
+  try {
+    state = await (await fetch('/state', { cache: 'no-store' })).json();
+    $('link').className = 'live'; $('link').textContent = 'live from QNX';
+    if (state.t !== lastT) { push(tiltHist, state.fallen ? null : state.th * 180 / Math.PI); lastT = state.t; }
+    if (state.w !== lastWin) { push(latHist, state.wavg < 0 ? null : state.wlat); push(missHist, state.wmiss); lastWin = state.w; }
+    render();
+  } catch { $('link').className = 'down'; $('link').textContent = 'no connection to the target'; }
+  setTimeout(poll, 50);
+}
+
+function fit(c) {
+  // the height attribute is overwritten below, so remember the CSS height from the first call
+  const r = devicePixelRatio || 1, w = c.clientWidth, h = +(c.dataset.h ||= c.getAttribute('height'));
+  if (c.width !== w * r) { c.width = w * r; c.height = h * r; c.style.height = h + 'px'; }
+  const g = c.getContext('2d'); g.setTransform(r, 0, 0, r, 0, 0); return [g, w, h];
+}
+
+function drawScene() {
+  const [g, w, h] = fit($('scene')), s = state;
+  g.clearRect(0, 0, w, h);
+  const floor = h - 40, scale = (w - 40) / 4.8, cx = x => w / 2 + x * scale;
+  g.strokeStyle = '#323a47'; g.lineWidth = 2;
+  g.beginPath(); g.moveTo(20, floor); g.lineTo(w - 20, floor); g.stroke();
+  g.fillStyle = '#323a47'; g.fillRect(16, floor - 30, 4, 30); g.fillRect(w - 20, floor - 30, 4, 30);
+  g.fillStyle = '#5a6372'; g.font = '11px sans-serif'; g.fillText('0', cx(0) - 3, floor + 16);
+  if (!s) return;
+  const x = cx(Math.max(-2.4, Math.min(2.4, s.x))), r = 22;
+  const th = s.fallen ? Math.sign(s.th || 1) * Math.PI / 2 * 0.92 : s.th, len = 0.7 * scale * 0.9;
+  // body
+  g.save(); g.translate(x, floor - r); g.rotate(th);
+  g.fillStyle = s.fallen ? '#7a2c33' : '#5aa9ff';
+  g.beginPath(); g.roundRect(-14, -len, 28, len, 8); g.fill();
+  g.fillStyle = '#0f1216'; g.beginPath(); g.arc(0, -len + 22, 7, 0, 7); g.fill();   // "eye"
+  g.fillStyle = s.fallen ? '#f04f5a' : '#e6e9ee'; g.beginPath(); g.arc(0, -len + 22, 3, 0, 7); g.fill();
+  g.restore();
+  // wheel
+  g.fillStyle = '#222833'; g.strokeStyle = '#8b93a1'; g.lineWidth = 3;
+  g.beginPath(); g.arc(x, floor - r, r, 0, 7); g.fill(); g.stroke();
+  // motor force arrow
+  if (!s.fallen && Math.abs(s.force) > 0.3) {
+    const len2 = s.force / 25 * 70;
+    g.strokeStyle = g.fillStyle = '#f5a524'; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(x, floor + 12); g.lineTo(x + len2, floor + 12); g.stroke();
+    g.beginPath(); g.moveTo(x + len2, floor + 12); g.lineTo(x + len2 - Math.sign(len2) * 7, floor + 7);
+    g.lineTo(x + len2 - Math.sign(len2) * 7, floor + 17); g.fill();
+  }
+  if (s.fallen) {
+    g.fillStyle = '#f04f5a'; g.font = '600 26px sans-serif'; g.textAlign = 'center';
+    g.fillText('FALLEN', w / 2, 60); g.font = '13px sans-serif'; g.fillStyle = '#8b93a1';
+    g.fillText('the plant stands it up again after 2 s', w / 2, 82); g.textAlign = 'start';
+  }
+}
+
+function drawChart(id, series, opts) {
+  const [g, w, h] = fit($(id)), pad = 30;
+  g.clearRect(0, 0, w, h);
+  const y = v => h - 16 - (Math.min(v, opts.max) - opts.min) / (opts.max - opts.min) * (h - 26);
+  const x = i => pad + i / (HIST - 1) * (w - pad - 6);
+  g.fillStyle = '#5a6372'; g.font = '10px sans-serif'; g.strokeStyle = '#262c35'; g.lineWidth = 1;
+  for (const t of opts.ticks) { g.beginPath(); g.moveTo(pad, y(t)); g.lineTo(w - 6, y(t)); g.stroke(); g.fillText(t, 2, y(t) + 3); }
+  if (opts.bars) {
+    g.fillStyle = 'rgba(240,79,90,.75)';
+    const off = HIST - opts.bars.length, bw = Math.max(2, (w - pad) / HIST - 1);
+    opts.bars.forEach((v, i) => { if (v > 0) { const top = y(Math.min(v, 100) / 100 * opts.max); g.fillRect(x(i + off) - bw / 2, top, bw, y(opts.min) - top); } });
+  }
+  g.strokeStyle = opts.color; g.lineWidth = 2; g.beginPath();
+  const off = HIST - series.length; let pen = false;
+  series.forEach((v, i) => { if (v == null) { pen = false; return; } pen ? g.lineTo(x(i + off), y(v)) : g.moveTo(x(i + off), y(v)); pen = true; });
+  g.stroke();
+}
+
+function render() {
+  const s = state; if (!s) return;
+  const high = s.prio === 40;
+  $('prio').textContent = s.prio; $('prio').className = 'v ' + (high ? 'ok' : 'bad');
+  $('prio-n').textContent = high ? 'above the AI job (9)' : 'below the AI job (9)';
+  $('load').textContent = s.load ? 'ON' : 'off'; $('load').className = 'v ' + (s.load ? 'warn' : '');
+  $('load-n').textContent = s.load ? `${s.ncpu} CPUs saturated at priority 9` : `${s.ncpu} CPUs available`;
+  const lat = s.wavg < 0 ? null : s.wlat;
+  $('lat').textContent = lat == null ? 'no reply' : lat.toFixed(lat < 10 ? 1 : 0) + ' µs';
+  $('lat').className = 'v ' + (lat == null ? 'bad' : lat < 200 ? 'ok' : 'warn');
+  $('miss').textContent = s.missed.toLocaleString(); $('miss').className = 'v ' + (s.wmiss ? 'bad' : 'ok');
+  $('miss-n').textContent = `${s.wmiss} in the last 100 ms · ${s.on_time.toLocaleString()} met`;
+  $('rst').textContent = s.restarts;
+  $('rst-n').textContent = s.restart_ms >= 0 ? `last back in ${s.restart_ms.toFixed(1)} ms` : (s.ctrl ? `pid ${s.ctrl}` : 'starting');
+  $('up').textContent = s.fallen ? '—' : s.upright.toFixed(1) + ' s'; $('up').className = 'v ' + (s.fallen ? 'bad' : 'ok');
+  $('up-n').textContent = `${s.falls} fall${s.falls === 1 ? '' : 's'} so far`;
+  $('b-load').textContent = s.load ? 'Stop AI vision load' : 'Start AI vision load';
+  $('b-load').classList.toggle('on', !!s.load);
+  $('b-prio').textContent = high ? 'Demote controller to priority 8' : 'Restore controller to priority 40';
+  $('b-prio').classList.toggle('on', !high);
+
+  const starved = s.load && !high, story = $('story');
+  story.className = starved || s.fallen ? 'bad' : '';
+  story.textContent = starved
+    ? 'The controller (8) now ranks below the AI job (9) that fills every CPU. QNX always runs the highest-priority ready thread, so the balance loop never gets the CPU, the motor watchdog cuts power, and the robot falls.'
+    : s.load
+    ? 'Every CPU is busy with the AI job, yet the balance loop answers each 1 ms sample within microseconds: at priority 40 it preempts the AI job the instant a sample arrives.'
+    : !high
+    ? 'The controller runs at priority 8. Nothing busy outranks it yet, so it still balances. Start the AI load to see what a wrong priority costs.'
+    : 'The plant publishes a tilt sample on /dev/imu every millisecond; the controller reads it, computes the motor force and sends it back by QNX message passing.';
+
+  drawScene();
+  drawChart('tilt', tiltHist, { min: -45, max: 45, ticks: [-40, -20, 0, 20, 40], color: '#5aa9ff' });
+  drawChart('timing', latHist, { min: 0, max: 300, ticks: [0, 100, 200, 300], color: '#3ecf8e', bars: missHist });
+}
+
+addEventListener('resize', render);
+poll();
+</script>
+</body>
+</html>

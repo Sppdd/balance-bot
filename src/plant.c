@@ -1,0 +1,345 @@
+/* plant: the simulated balancing robot and the services around it.
+ *
+ *   physics    (prio 60)  a 1 kHz timer pulse steps the body and publishes a tilt sample
+ *   /dev/imu   resource manager: read() blocks until the next sample, like a data-ready IMU
+ *   motor      name_attach() channel: the controller's MsgSend carries the force; the reply
+ *              tells a freshly started controller which priority to run at (the dashboard
+ *              changes a running one directly with SchedSet)
+ *   supervisor (prio 55)  spawns ./controller and restarts it the moment it dies
+ *   http       (prio 12)  the dashboard and its controls on port 8790
+ */
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <sys/neutrino.h>
+#include <sys/syspage.h>
+#include <sys/iofunc.h>
+#include <sys/dispatch.h>
+#include "physics.h"
+#include "protocol.h"
+
+extern char **environ;
+
+#define PULSE_TICK      _PULSE_CODE_MINAVAIL
+#define MAX_READERS     8
+#define WATCHDOG_STEPS  3      /* no fresh command for 3 ms: motor off, as a real drive would */
+#define RESET_STEPS     2000   /* a fallen robot is stood up again after 2 s */
+#define NOISE           0.005  /* rad/s random tilt-rate kick per step: floor bumps, wind */
+#define SENSOR_NOISE    0.001  /* rad of IMU noise */
+#define SHOVE           1.5    /* rad/s added by a shove */
+#define WINDOW          100    /* physics steps per chart point (100 ms) */
+
+/* Everything below is shared between threads and guarded by mtx (priority-inheriting). */
+static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
+static bot_state body;
+static uint32_t seed = 12345;
+static double force, pending_shove, cps;
+static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
+static int fallen, want_prio = PRIO_CTRL_HIGH;
+static int readers[MAX_READERS], nreaders;  /* rcvids of read()s waiting for the next sample */
+static pid_t ctrl_pid, load_pid;
+static uint64_t ctrl_died_at;
+static int awaiting_restart;
+static unsigned restarts, falls;
+static double last_restart_ms = -1;
+static uint64_t on_time, missed;
+static double win_lat_max, win_lat_sum;
+static unsigned win_n, win_miss;
+static struct { uint64_t id; double lat_max, lat_avg; unsigned miss; } last_win;
+
+static void stand_up_locked(void) {
+    body = (bot_state){ .th = 0.02 * bot_noise(&seed) };
+    fallen = 0;
+    upright_since = seq;
+}
+
+/* One physics step: called by the physics thread on every timer pulse, with mtx held. */
+static void step_locked(void) {
+    /* The command answering the previous sample had to arrive before this step. */
+    if (seq) {
+        if (last_cmd_seq == seq) on_time++;
+        else { missed++; win_miss++; }
+    }
+    if (seq - last_cmd_seq > WATCHDOG_STEPS) force = 0;
+
+    if (fallen) {
+        if (seq - fallen_since >= RESET_STEPS) stand_up_locked();
+    } else {
+        body.thd += NOISE * bot_noise(&seed) + pending_shove;
+        pending_shove = 0;
+        bot_step(&body, force, BOT_DT);
+        if (bot_fallen(&body)) { fallen = 1; fallen_since = seq; falls++; }
+    }
+
+    seq++;
+    imu_sample s = { seq, body.x, body.xd, body.th + SENSOR_NOISE * bot_noise(&seed), body.thd };
+    published_at = ClockCycles();
+    for (int i = 0; i < nreaders; i++)  /* unblock every waiting read() with the new sample */
+        MsgReply(readers[i], sizeof s, &s, sizeof s);
+    nreaders = 0;
+
+    if (seq % WINDOW == 0) {
+        last_win.id = seq / WINDOW;
+        last_win.lat_max = win_lat_max;
+        last_win.lat_avg = win_n ? win_lat_sum / win_n : -1;
+        last_win.miss = win_miss;
+        win_lat_max = win_lat_sum = 0;
+        win_n = win_miss = 0;
+    }
+}
+
+static void *physics(void *unused) {
+    int chid = ChannelCreate(_NTO_CHF_PRIVATE);
+    int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
+    struct sigevent ev;
+    SIGEV_PULSE_INIT(&ev, coid, PRIO_PHYSICS, PULSE_TICK, 0);
+    timer_t timer;
+    if (chid == -1 || coid == -1 || timer_create(CLOCK_MONOTONIC, &ev, &timer) == -1) {
+        perror("plant: physics timer");
+        exit(1);
+    }
+    struct itimerspec period = { .it_value = { 0, 1000000 }, .it_interval = { 0, 1000000 } };
+    timer_settime(timer, 0, &period, NULL);
+    for (;;) {
+        struct _pulse pulse;
+        if (MsgReceivePulse(chid, &pulse, sizeof pulse, NULL) == -1 || pulse.code != PULSE_TICK) continue;
+        pthread_mutex_lock(&mtx);
+        step_locked();
+        pthread_mutex_unlock(&mtx);
+    }
+}
+
+/* /dev/imu: every read() waits for the next physics step. The reply comes from step_locked(). */
+static int imu_read(resmgr_context_t *ctp, io_read_t *msg, iofunc_ocb_t *ocb) {
+    int status = iofunc_read_verify(ctp, msg, ocb, NULL);
+    if (status != EOK) return status;
+    if ((msg->i.xtype & _IO_XTYPE_MASK) != _IO_XTYPE_NONE) return ENOSYS;
+    if (msg->i.nbytes < sizeof(imu_sample)) return EINVAL;
+    pthread_mutex_lock(&mtx);
+    if (nreaders == MAX_READERS) { pthread_mutex_unlock(&mtx); return EBUSY; }
+    readers[nreaders++] = ctp->rcvid;
+    pthread_mutex_unlock(&mtx);
+    return _RESMGR_NOREPLY;
+}
+
+/* Motor commands. This thread receives at the sender's priority (priority inheritance). */
+static void *motor(void *arg) {
+    name_attach_t *att = arg;
+    for (;;) {
+        union { uint16_t type; struct _pulse pulse; motor_cmd cmd; } msg;
+        struct _msg_info info;
+        int rcvid = MsgReceive(att->chid, &msg, sizeof msg, &info);
+        if (rcvid == -1) continue;
+        if (rcvid == 0) {
+            if (msg.pulse.code == _PULSE_CODE_DISCONNECT) ConnectDetach(msg.pulse.scoid);
+            continue;
+        }
+        if (msg.type == _IO_CONNECT) { MsgReply(rcvid, EOK, NULL, 0); continue; }
+        if (msg.type != MOTOR_CMD) { MsgError(rcvid, ENOSYS); continue; }
+
+        uint64_t now = ClockCycles();
+        motor_reply reply;
+        pthread_mutex_lock(&mtx);
+        force = bot_clamp(msg.cmd.force);
+        if (msg.cmd.seq == seq && last_cmd_seq != seq) {  /* on time: answers the latest sample */
+            double us = (double)(now - published_at) / cps * 1e6;
+            if (us > win_lat_max) win_lat_max = us;
+            win_lat_sum += us;
+            win_n++;
+            last_cmd_seq = seq;
+            if (awaiting_restart && info.pid == ctrl_pid) {
+                last_restart_ms = (double)(now - ctrl_died_at) / cps * 1e3;
+                awaiting_restart = 0;
+            }
+        }
+        reply.priority = want_prio;
+        pthread_mutex_unlock(&mtx);
+        MsgReply(rcvid, EOK, &reply, sizeof reply);
+    }
+    return NULL;
+}
+
+static pid_t start_program(const char *path, char *const argv[]) {
+    pid_t pid;
+    int e = posix_spawn(&pid, path, NULL, NULL, argv, environ);
+    if (e) { fprintf(stderr, "plant: cannot start %s: %s\n", path, strerror(e)); return -1; }
+    return pid;
+}
+
+static void *supervisor(void *unused) {
+    char *argv[] = { "controller", NULL };
+    for (;;) {
+        uint64_t started = ClockCycles();
+        pid_t pid = start_program("./controller", argv);
+        if (pid == -1) { sleep(1); continue; }
+        pthread_mutex_lock(&mtx);
+        ctrl_pid = pid;
+        pthread_mutex_unlock(&mtx);
+
+        int status;
+        while (waitpid(pid, &status, 0) == -1 && errno == EINTR) {}
+
+        uint64_t now = ClockCycles();
+        pthread_mutex_lock(&mtx);
+        ctrl_pid = 0;
+        ctrl_died_at = now;
+        awaiting_restart = 1;
+        restarts++;
+        pthread_mutex_unlock(&mtx);
+        if ((double)(now - started) / cps < 0.05) usleep(200000);  /* crash loop: don't spin */
+    }
+    return NULL;
+}
+
+/* ---- dashboard ---- */
+
+static void send_all(int fd, const char *buf, size_t len) {
+    while (len) {
+        ssize_t n = send(fd, buf, len, 0);
+        if (n <= 0) return;
+        buf += n;
+        len -= (size_t)n;
+    }
+}
+
+static void respond(int fd, const char *status, const char *type, const char *body, size_t len) {
+    char head[256];
+    int n = snprintf(head, sizeof head, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n", status, type, len);
+    send_all(fd, head, (size_t)n);
+    send_all(fd, body, len);
+}
+
+static void send_file(int fd, const char *path) {
+    static char buf[256 * 1024];
+    FILE *f = fopen(path, "rb");
+    if (!f) { respond(fd, "404 Not Found", "text/plain", "dashboard.html missing\n", 23); return; }
+    size_t n = fread(buf, 1, sizeof buf, f);
+    fclose(f);
+    respond(fd, "200 OK", "text/html; charset=utf-8", buf, n);
+}
+
+static void send_state(int fd) {
+    char js[1024];
+    pthread_mutex_lock(&mtx);
+    int n = snprintf(js, sizeof js,
+        "{\"t\":%.3f,\"x\":%.4f,\"th\":%.4f,\"force\":%.2f,\"fallen\":%d,\"prio\":%d,"
+        "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
+        "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
+        "\"upright\":%.1f}",
+        seq * BOT_DT, body.x, body.th, force, fallen, want_prio,
+        (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
+        (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
+        (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT);
+    pthread_mutex_unlock(&mtx);
+    respond(fd, "200 OK", "application/json", js, (size_t)n);
+}
+
+static void command(const char *q) {
+    if (!strcmp(q, "a=load_on")) {
+        if (!load_pid) { char *argv[] = { "aiload", NULL }; pid_t p = start_program("./aiload", argv); if (p > 0) load_pid = p; }
+        return;
+    }
+    if (!strcmp(q, "a=load_off")) {
+        if (load_pid) { kill(load_pid, SIGKILL); waitpid(load_pid, NULL, 0); load_pid = 0; }
+        return;
+    }
+    pthread_mutex_lock(&mtx);
+    if (!strcmp(q, "a=shove_left")) pending_shove -= SHOVE;
+    else if (!strcmp(q, "a=shove_right")) pending_shove += SHOVE;
+    else if (!strcmp(q, "a=prio_high") || !strcmp(q, "a=prio_low")) {
+        want_prio = q[7] == 'h' ? PRIO_CTRL_HIGH : PRIO_CTRL_LOW;
+        /* Set it from here: a starved controller never runs to read the new priority itself. */
+        struct sched_param param = { .sched_priority = want_prio };
+        if (ctrl_pid) SchedSet(ctrl_pid, 1, SCHED_NOCHANGE, &param);
+    }
+    else if (!strcmp(q, "a=kill") && ctrl_pid) kill(ctrl_pid, SIGKILL);
+    else if (!strcmp(q, "a=reset")) stand_up_locked();
+    pthread_mutex_unlock(&mtx);
+}
+
+static void *http(void *unused) {
+    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(HTTP_PORT),
+                                .sin_addr.s_addr = htonl(INADDR_ANY) };
+    if (ls == -1 || bind(ls, (struct sockaddr *)&addr, sizeof addr) == -1 || listen(ls, 8) == -1) {
+        perror("plant: dashboard port");
+        return NULL;
+    }
+    for (;;) {
+        int fd = accept(ls, NULL, NULL);
+        if (fd == -1) continue;
+        struct timeval tv = { 1, 0 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char req[1024], path[256];
+        ssize_t n = recv(fd, req, sizeof req - 1, 0);
+        if (n > 0) {
+            req[n] = 0;
+            if (sscanf(req, "GET %255s", path) != 1) respond(fd, "405 Method Not Allowed", "text/plain", "", 0);
+            else if (!strcmp(path, "/")) send_file(fd, "dashboard.html");
+            else if (!strcmp(path, "/state")) send_state(fd);
+            else if (!strncmp(path, "/cmd?", 5)) { command(path + 5); send_state(fd); }
+            else respond(fd, "404 Not Found", "text/plain", "", 0);
+        }
+        close(fd);
+    }
+}
+
+static void start(void *(*fn)(void *), int prio, void *arg) {
+    pthread_attr_t attr;
+    struct sched_param param = { .sched_priority = prio };
+    pthread_attr_init(&attr);
+    pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+    pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+    pthread_attr_setschedparam(&attr, &param);
+    pthread_t t;
+    int e = pthread_create(&t, &attr, fn, arg);
+    if (e) { fprintf(stderr, "plant: pthread_create: %s\n", strerror(e)); exit(1); }
+}
+
+int main(void) {
+    cps = (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    signal(SIGPIPE, SIG_IGN);
+    stand_up_locked();
+
+    name_attach_t *att = name_attach(NULL, PLANT_NAME, 0);
+    if (!att) { perror("plant: name_attach"); return 1; }
+
+    dispatch_t *dpp = dispatch_create();
+    resmgr_attr_t rattr = { .nparts_max = 1, .msg_max_size = 2048 };
+    resmgr_connect_funcs_t connect_funcs;
+    resmgr_io_funcs_t io_funcs;
+    iofunc_attr_t imu_attr;
+    iofunc_func_init(_RESMGR_CONNECT_NFUNCS, &connect_funcs, _RESMGR_IO_NFUNCS, &io_funcs);
+    io_funcs.read = imu_read;
+    iofunc_attr_init(&imu_attr, S_IFCHR | 0444, NULL, NULL);
+    if (!dpp || resmgr_attach(dpp, &rattr, IMU_PATH, _FTYPE_ANY, 0, &connect_funcs, &io_funcs, &imu_attr) == -1) {
+        perror("plant: resmgr_attach " IMU_PATH);
+        return 1;
+    }
+
+    start(physics, PRIO_PHYSICS, NULL);
+    start(motor, PRIO_CTRL_HIGH, att);
+    start(supervisor, PRIO_SUPERVISOR, NULL);
+    start(http, PRIO_HTTP, NULL);
+    printf("plant: robot running at 1 kHz, %s ready, dashboard on port %d\n", IMU_PATH, HTTP_PORT);
+    fflush(stdout);
+
+    dispatch_context_t *ctp = dispatch_context_alloc(dpp);
+    for (;;) {
+        if ((ctp = dispatch_block(ctp)) == NULL) { perror("plant: dispatch_block"); return 1; }
+        dispatch_handler(ctp);
+    }
+}
