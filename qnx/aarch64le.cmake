@@ -1,0 +1,18 @@
+# CMake toolchain for QNX 8.0 aarch64le with the SDP's qcc (source qnxsdp-env.sh first).
+# _QNX_SOURCE: the build asks for strict POSIX, which hides the QNX extensions llama.cpp uses.
+set(CMAKE_SYSTEM_NAME QNX)
+set(CMAKE_SYSTEM_VERSION 8.0.0)
+set(CMAKE_SYSTEM_PROCESSOR aarch64)
+set(CMAKE_C_COMPILER qcc)
+set(CMAKE_C_COMPILER_TARGET gcc_ntoaarch64le)
+set(CMAKE_CXX_COMPILER q++)
+set(CMAKE_CXX_COMPILER_TARGET gcc_ntoaarch64le_cxx)
+set(CMAKE_ASM_COMPILER qcc)
+set(CMAKE_ASM_COMPILER_TARGET gcc_ntoaarch64le)
+set(CMAKE_SYSROOT $ENV{QNX_TARGET})
+set(CMAKE_FIND_ROOT_PATH $ENV{QNX_TARGET} $ENV{QNX_TARGET}/aarch64le)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_C_FLAGS_INIT "-D_QNX_SOURCE")
+set(CMAKE_CXX_FLAGS_INIT "-D_QNX_SOURCE")

@@ -40,7 +40,11 @@
   button.on { border-color: var(--accent); background: #1d2a3b; }
   button.danger { border-color: #5a2a30; }
   .wide { grid-column: span 2; }
-  .charts { grid-column: span 2; display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .charts { grid-column: span 2; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 16px; }
+  #ai-q { color: var(--dim); font-size: 12px; margin: 6px 0; min-height: 30px; }
+  #ai-a { font: 12px/1.45 ui-monospace, Menlo, monospace; height: 112px; overflow: hidden;
+          display: flex; flex-direction: column-reverse; white-space: pre-wrap; }
+  #ai-tps { font-size: 22px; font-weight: 600; }
   .legend { font-size: 11px; color: var(--dim); margin-top: 4px; }
   @media (max-width: 900px) { main, .charts { grid-template-columns: 1fr; } .charts { grid-column: auto; } }
 </style>
@@ -61,8 +65,10 @@
   <section class="panel">
     <h2>Real-time health</h2>
     <div class="tiles">
+      <div class="tile"><div class="k">Balanced by</div><div class="v" id="law">–</div><div class="n" id="law-n"></div></div>
+      <div class="tile"><div class="k">Inference time, worst</div><div class="v" id="inf">–</div><div class="n" id="inf-n"></div></div>
       <div class="tile"><div class="k">Controller priority</div><div class="v" id="prio">–</div><div class="n" id="prio-n"></div></div>
-      <div class="tile"><div class="k">AI vision load</div><div class="v" id="load">–</div><div class="n" id="load-n"></div></div>
+      <div class="tile"><div class="k">AI load</div><div class="v" id="load">–</div><div class="n" id="load-n"></div></div>
       <div class="tile"><div class="k">Loop response, worst</div><div class="v" id="lat">–</div><div class="n">last 100 ms, sample to motor</div></div>
       <div class="tile"><div class="k">Missed 1 ms deadlines</div><div class="v" id="miss">–</div><div class="n" id="miss-n"></div></div>
       <div class="tile"><div class="k">Controller restarts</div><div class="v" id="rst">–</div><div class="n" id="rst-n"></div></div>
@@ -71,7 +77,8 @@
     <div class="controls">
       <button data-a="shove_left">⟵ Shove</button>
       <button data-a="shove_right">Shove ⟶</button>
-      <button id="b-load" class="wide">Start AI vision load</button>
+      <button id="b-law" class="wide">Switch to hand-designed control</button>
+      <button id="b-load" class="wide">Start AI load</button>
       <button id="b-prio" class="wide">Demote controller to priority 8</button>
       <button id="b-inherit" class="wide">Turn off priority inheritance</button>
       <button data-a="kill" class="danger">Kill controller</button>
@@ -90,6 +97,12 @@
       <canvas id="timing" height="160" aria-label="Loop response and missed deadlines"></canvas>
       <div class="legend"><span class="ok">■</span> worst response per 100 ms (µs) &nbsp; <span class="bad">■</span> missed deadlines per 100 ms</div>
     </section>
+    <section class="panel" aria-live="off">
+      <h2>On-device AI</h2>
+      <div><span id="ai-tps">–</span> <span class="legend" id="ai-n"></span></div>
+      <div id="ai-q"></div>
+      <div id="ai-a"><span id="ai-t"></span></div>
+    </section>
   </div>
 </main>
 
@@ -102,6 +115,7 @@ const push = (a, v) => { a.push(v); if (a.length > HIST) a.shift(); };
 
 async function send(a) { try { state = await (await fetch('/cmd?a=' + a)).json(); render(); } catch {} }
 document.querySelectorAll('button[data-a]').forEach(b => b.onclick = () => send(b.dataset.a));
+$('b-law').onclick = () => send(state && state.law ? 'law_sf' : 'law_nn');
 $('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
 $('b-prio').onclick = () => send(state && state.prio === 40 ? 'prio_low' : 'prio_high');
 $('b-inherit').onclick = () => send(state && state.inherit ? 'inherit_off' : 'inherit_on');
@@ -115,6 +129,32 @@ async function poll() {
     render();
   } catch { $('link').className = 'down'; $('link').textContent = 'no connection to the target'; }
   setTimeout(poll, 50);
+}
+
+// The language model's live output, from llmload through the plant (GET /ai).
+async function pollAI() {
+  const s = state;
+  if (s && s.load && s.llm) {
+    try {
+      const txt = await (await fetch('/ai', { cache: 'no-store' })).text();
+      const nl = txt.indexOf('\n'), nl2 = txt.indexOf('\n', nl + 1);
+      if (nl > 0 && nl2 > 0) {
+        const [tps, tokens] = txt.slice(0, nl).split(' ');
+        $('ai-tps').textContent = (+tps).toFixed(0) + ' tokens/s';
+        $('ai-n').textContent = `· ${(+tokens).toLocaleString()} generated · priority 9`;
+        $('ai-q').textContent = 'Q: ' + txt.slice(nl + 1, nl2);
+        $('ai-t').textContent = txt.slice(nl2 + 1);
+      }
+    } catch {}
+  } else {
+    $('ai-tps').textContent = s && s.load ? 'synthetic' : 'idle';
+    $('ai-n').textContent = '';
+    $('ai-q').textContent = s && s.load
+      ? 'No model on the target: aiload runs busy loops instead (see README, "Real AI load").'
+      : 'Start the AI load: an open language model (Qwen2.5-0.5B, llama.cpp) answers questions on every CPU at priority 9, below the balance loop.';
+    $('ai-t').textContent = '';
+  }
+  setTimeout(pollAI, 200);
 }
 
 function fit(c) {
@@ -184,7 +224,7 @@ function render() {
   $('prio').textContent = s.prio; $('prio').className = 'v ' + (high ? 'ok' : 'bad');
   $('prio-n').textContent = (high ? 'above' : 'below') + ' the AI job (9) · motor service ' + (s.inherit ? 'inherits it' : 'fixed at 5');
   $('load').textContent = s.load ? 'ON' : 'off'; $('load').className = 'v ' + (s.load ? 'warn' : '');
-  $('load-n').textContent = s.load ? `${s.ncpu} CPUs saturated at priority 9` : `${s.ncpu} CPUs available`;
+  $('load-n').textContent = s.load ? (s.llm ? `language model on ${s.ncpu} CPUs, priority 9` : `${s.ncpu} CPUs saturated at priority 9`) : `${s.ncpu} CPUs available`;
   const lat = s.wavg < 0 ? null : s.wlat;
   $('lat').textContent = lat == null ? 'no reply' : lat.toFixed(lat < 10 ? 1 : 0) + ' µs';
   $('lat').className = 'v ' + (lat == null ? 'bad' : lat < 200 ? 'ok' : 'warn');
@@ -194,7 +234,14 @@ function render() {
   $('rst-n').textContent = s.restart_ms >= 0 ? `last back in ${s.restart_ms.toFixed(1)} ms` : (s.ctrl ? `pid ${s.ctrl}` : 'starting');
   $('up').textContent = s.fallen ? '—' : s.upright.toFixed(1) + ' s'; $('up').className = 'v ' + (s.fallen ? 'bad' : 'ok');
   $('up-n').textContent = `${s.falls} fall${s.falls === 1 ? '' : 's'} so far`;
-  $('b-load').textContent = s.load ? 'Stop AI vision load' : 'Start AI vision load';
+  const nn = s.law === 1;
+  $('law').textContent = nn ? 'Neural net' : 'Equations'; $('law').className = 'v ' + (nn ? 'ok' : '');
+  $('law-n').textContent = nn ? '369 weights, trained by reinforcement learning' : 'hand-designed state feedback';
+  $('inf').textContent = s.inf_max < 0 ? '–' : s.inf_max.toFixed(s.inf_max < 10 ? 2 : 1) + ' µs';
+  $('inf').className = 'v ' + (s.inf_max >= 0 && s.inf_max < 100 ? 'ok' : '');
+  $('inf-n').textContent = s.inf_avg < 0 ? 'no command this window' : `avg ${s.inf_avg.toFixed(2)} µs · budget 1000 µs`;
+  $('b-law').textContent = nn ? 'Switch to hand-designed control' : 'Switch to the neural network';
+  $('b-load').textContent = s.load ? 'Stop AI load' : 'Start AI load';
   $('b-load').classList.toggle('on', !!s.load);
   $('b-prio').textContent = high ? 'Demote controller to priority 8' : 'Restore controller to priority 40';
   $('b-prio').classList.toggle('on', !high);
@@ -208,7 +255,7 @@ function render() {
     : starved
     ? 'The controller (8) now ranks below the AI job (9) that fills every CPU. QNX always runs the highest-priority ready thread, so the balance loop never gets the CPU, the motor watchdog cuts power, and the robot falls.'
     : s.load
-    ? 'Every CPU is busy with the AI job, yet the balance loop answers each 1 ms sample within microseconds: at priority 40 it preempts the AI job the instant a sample arrives.'
+    ? `Every CPU is busy with ${s.llm ? 'the language model' : 'the AI job'}, yet the ${s.law === 1 ? 'neural network' : 'balance loop'} answers each 1 ms sample within microseconds: at priority 40 it preempts the AI job the instant a sample arrives.`
     : !s.inherit
     ? 'Priority inheritance is off: the motor service keeps a fixed priority 5 whoever calls it. Nothing busy outranks it yet, so the robot still balances. Start the AI load.'
     : !high
@@ -221,7 +268,7 @@ function render() {
 }
 
 addEventListener('resize', render);
-poll();
+poll(); pollAI();
 </script>
 </body>
 </html>

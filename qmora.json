@@ -1,12 +1,13 @@
 {
-  "binaries" : [
+  "binaries": [
     "plant",
     "controller",
     "aiload",
+    "llmload",
     "dashboard.html"
   ],
-  "id" : "balance-bot",
-  "name" : "balance-bot",
-  "targetID" : "visual-test",
-  "template" : "hello-qnx"
+  "id": "balance-bot",
+  "name": "balance-bot",
+  "targetID": "smart-board",
+  "template": "hello-qnx"
 }

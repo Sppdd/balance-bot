@@ -8,13 +8,15 @@
 #define PLANT_NAME "balance-bot/plant"  /* name_attach(): the controller sends motor commands here */
 #define IMU_PATH   "/dev/imu"           /* the plant's resource manager: read() one tilt sample */
 #define HTTP_PORT  8790                 /* forward this target port to the host to see the dashboard */
+#define AI_MODEL   "/dev/shmem/qwen.gguf"       /* llmload's default model (RAM: the image disk is small) */
+#define AI_SHM     "/balance-bot-ai"            /* shared memory: llmload's status for the dashboard */
 
 /* Priorities, 1-255, highest ready thread runs. Ordinary programs and sshd run at 10. */
 #define PRIO_PHYSICS     60  /* the world itself must never stall */
 #define PRIO_SUPERVISOR  55  /* restarts a dead controller at once */
 #define PRIO_CTRL_HIGH   40  /* correct: the balance loop outranks everything it competes with */
 #define PRIO_HTTP        12  /* the dashboard */
-#define PRIO_AI_LOAD      9  /* the "AI vision" job: below normal programs, so the shell stays usable */
+#define PRIO_AI_LOAD      9  /* the AI job (llmload, or aiload without a model): below normal programs */
 #define PRIO_CTRL_LOW     8  /* the mistake: one step below the AI job */
 #define PRIO_MOTOR_FIXED  5  /* the motor service when priority inheritance is turned off */
 
@@ -29,7 +31,7 @@ typedef struct {
 typedef struct {
     uint16_t type;   /* MOTOR_CMD */
     uint16_t zero;
-    uint32_t pad;
+    uint32_t compute_ns;  /* how long the controller took to compute the force */
     uint64_t seq;    /* the sample this command answers */
     double force;    /* N */
 } motor_cmd;
@@ -39,6 +41,20 @@ typedef struct {
     int32_t pid;       /* the plant's process ID, for ConnectAttach() to chid */
     int32_t chid;      /* where to send the next command: 0 = PLANT_NAME (priority inheritance),
                           else the plant's _NTO_CHF_FIXED_PRIORITY channel */
+    int32_t law;       /* which balance law to use: LAW_NEURAL or LAW_STATE_FEEDBACK */
 } motor_reply;
+
+#define LAW_STATE_FEEDBACK 0  /* hand-designed full state feedback, physics.h bot_control() */
+#define LAW_NEURAL         1  /* the trained neural network, policy.h bot_policy() */
+
+/* llmload's status in shared memory. seq is odd while llmload writes; a reader copies the
+ * struct and keeps the copy only if seq was even and unchanged across it (a seqlock). */
+typedef struct {
+    uint32_t seq;            /* accessed with __atomic builtins */
+    float tps;               /* tokens per second for the current answer */
+    uint64_t tokens;         /* tokens generated since llmload started */
+    char question[384];
+    char answer[2048];
+} ai_status;
 
 #endif

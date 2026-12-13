@@ -11,6 +11,7 @@
  *   http       (prio 12)  the dashboard and its controls on port 8790
  */
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -23,6 +24,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <sys/neutrino.h>
 #include <sys/syspage.h>
 #include <sys/iofunc.h>
@@ -48,11 +50,15 @@ static uint32_t seed = 12345;
 static double force, pending_shove, cps;
 static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
 static int fallen, want_prio = PRIO_CTRL_HIGH;
+static int law = LAW_NEURAL;          /* the balance law the dashboard chose */
+static double win_inf_max, win_inf_sum; /* the controller's compute time, this window (µs) */
+static double last_inf_max = -1, last_inf_avg = -1;
 static int inherit = 1;               /* 0: motor commands go to the fixed-priority channel */
 static int fixed_chid;
 static pthread_t fixed_tid;
 static int readers[MAX_READERS], nreaders;  /* rcvids of read()s waiting for the next sample */
 static pid_t ctrl_pid, load_pid;
+static int load_llm;  /* the running AI job is llmload, not aiload */
 static uint64_t ctrl_died_at;
 static int awaiting_restart;
 static unsigned restarts, falls;
@@ -98,6 +104,9 @@ static void step_locked(void) {
         last_win.lat_max = win_lat_max;
         last_win.lat_avg = win_n ? win_lat_sum / win_n : -1;
         last_win.miss = win_miss;
+        last_inf_max = win_n ? win_inf_max : -1;
+        last_inf_avg = win_n ? win_inf_sum / win_n : -1;
+        win_inf_max = win_inf_sum = 0;
         win_lat_max = win_lat_sum = 0;
         win_n = win_miss = 0;
     }
@@ -143,12 +152,15 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
     uint64_t now = ClockCycles();
     motor_reply reply = { .pid = getpid() };
     pthread_mutex_lock(&mtx);
-    force = bot_clamp(cmd->force);
     if (cmd->seq == seq && last_cmd_seq != seq) {  /* on time: answers the latest sample */
+        force = bot_clamp(cmd->force);  /* a late command was computed from stale data: drop it */
         double us = (double)(now - published_at) / cps * 1e6;
         if (us > win_lat_max) win_lat_max = us;
         win_lat_sum += us;
         win_n++;
+        double inf = cmd->compute_ns / 1000.0;
+        if (inf > win_inf_max) win_inf_max = inf;
+        win_inf_sum += inf;
         last_cmd_seq = seq;
         if (awaiting_restart && info->pid == ctrl_pid) {
             last_restart_ms = (double)(now - ctrl_died_at) / cps * 1e3;
@@ -156,6 +168,7 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
         }
     }
     reply.priority = want_prio;
+    reply.law = law;
     reply.chid = inherit ? 0 : fixed_chid;
     pthread_mutex_unlock(&mtx);
     MsgReply(rcvid, EOK, &reply, sizeof reply);
@@ -265,19 +278,53 @@ static void send_state(int fd) {
         "{\"t\":%.3f,\"x\":%.4f,\"th\":%.4f,\"force\":%.2f,\"fallen\":%d,\"prio\":%d,"
         "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
         "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
-        "\"upright\":%.1f,\"inherit\":%d}",
+        "\"upright\":%.1f,\"inherit\":%d,\"llm\":%d,\"law\":%d,\"inf_max\":%.2f,\"inf_avg\":%.2f}",
         seq * BOT_DT, body.x, body.th, force, fallen, want_prio,
         (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
         (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
         (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
-        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit);
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg);
     pthread_mutex_unlock(&mtx);
     respond(fd, "200 OK", "application/json", js, (size_t)n);
 }
 
+/* llmload's status as text: "tokens/s tokens", the question, then the answer so far. */
+static void send_ai(int fd) {
+    static ai_status *st;
+    static char buf[sizeof(ai_status) + 64];
+    size_t n = 0;
+    if (!st) {
+        int sfd = shm_open(AI_SHM, O_RDONLY, 0);
+        if (sfd != -1) {
+            void *p = mmap(NULL, sizeof *st, PROT_READ, MAP_SHARED, sfd, 0);
+            if (p != MAP_FAILED) st = p;
+            close(sfd);
+        }
+    }
+    for (int tries = 0; st && load_pid && load_llm && tries < 10; tries++) {
+        ai_status copy;
+        uint32_t s1 = __atomic_load_n(&st->seq, __ATOMIC_ACQUIRE);
+        memcpy(&copy, st, sizeof copy);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if ((s1 & 1) || s1 != __atomic_load_n(&st->seq, __ATOMIC_RELAXED)) continue;
+        copy.question[sizeof copy.question - 1] = copy.answer[sizeof copy.answer - 1] = 0;
+        n = (size_t)snprintf(buf, sizeof buf, "%.1f %llu\n%s\n%s", copy.tps,
+                             (unsigned long long)copy.tokens, copy.question, copy.answer);
+        if (n >= sizeof buf) n = sizeof buf - 1;
+        break;
+    }
+    respond(fd, "200 OK", "text/plain; charset=utf-8", buf, n);
+}
+
 static void command(const char *q) {
     if (!strcmp(q, "a=load_on")) {
-        if (!load_pid) { char *argv[] = { "aiload", NULL }; pid_t p = start_program("./aiload", argv); if (p > 0) load_pid = p; }
+        if (!load_pid) {
+            /* A real language model if it is here, else the synthetic stand-in. */
+            load_llm = access("./llmload", X_OK) == 0 && access(AI_MODEL, R_OK) == 0;
+            char *llm[] = { "llmload", AI_MODEL, NULL }, *syn[] = { "aiload", NULL };
+            pid_t p = load_llm ? start_program("./llmload", llm) : start_program("./aiload", syn);
+            if (p > 0) load_pid = p;
+        }
         return;
     }
     if (!strcmp(q, "a=load_off")) {
@@ -303,11 +350,14 @@ static void command(const char *q) {
         if (fixed_tid) SchedSet(0, fixed_tid, SCHED_NOCHANGE, &param);
     }
     else if (!strcmp(q, "a=reset")) stand_up_locked();
+    else if (!strcmp(q, "a=law_nn")) law = LAW_NEURAL;
+    else if (!strcmp(q, "a=law_sf")) law = LAW_STATE_FEEDBACK;
     pthread_mutex_unlock(&mtx);
 }
 
 static void *http(void *unused) {
-    int ls = socket(AF_INET, SOCK_STREAM, 0), one = 1;
+    /* CLOEXEC: programs the plant spawns (controller, AI job) must not keep the port open. */
+    int ls = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0), one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(HTTP_PORT),
                                 .sin_addr.s_addr = htonl(INADDR_ANY) };
@@ -316,7 +366,7 @@ static void *http(void *unused) {
         return NULL;
     }
     for (;;) {
-        int fd = accept(ls, NULL, NULL);
+        int fd = accept4(ls, NULL, NULL, SOCK_CLOEXEC);
         if (fd == -1) continue;
         struct timeval tv = { 1, 0 };
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -327,6 +377,7 @@ static void *http(void *unused) {
             if (sscanf(req, "GET %255s", path) != 1) respond(fd, "405 Method Not Allowed", "text/plain", "", 0);
             else if (!strcmp(path, "/")) send_file(fd, "dashboard.html");
             else if (!strcmp(path, "/state")) send_state(fd);
+            else if (!strcmp(path, "/ai")) send_ai(fd);
             else if (!strncmp(path, "/cmd?", 5)) { command(path + 5); send_state(fd); }
             else respond(fd, "404 Not Found", "text/plain", "", 0);
         }

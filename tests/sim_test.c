@@ -3,11 +3,15 @@
 #include <assert.h>
 #include <stdio.h>
 #include "../src/physics.h"
+#include "../src/policy.h"
 
 #define NOISE 0.005  /* rad/s of random tilt-rate kick per step, same as the plant */
 
 /* Runs `ms` steps. The controller is missing from step gap_start for gap_ms steps. Returns the
  * step it fell at, or -1. */
+typedef double (*controller)(const bot_state *);
+static controller ctrl = bot_control;
+
 static int run(int ms, int gap_start, int gap_ms, int shove_at, double *worst_tilt) {
     bot_state s = {0};
     uint32_t seed = 12345;
@@ -18,7 +22,7 @@ static int run(int ms, int gap_start, int gap_ms, int shove_at, double *worst_ti
         if (t >= gap_start && t < gap_start + gap_ms) {
             if (++since_cmd > 3) force = 0;  /* plant watchdog: no command for 3 ms, motor off */
         } else {
-            force = bot_control(&s); since_cmd = 0;
+            force = ctrl(&s); since_cmd = 0;
         }
         if (t == shove_at) s.thd += 1.5;
         s.thd += NOISE * bot_noise(&seed);
@@ -29,20 +33,53 @@ static int run(int ms, int gap_start, int gap_ms, int shove_at, double *worst_ti
     return -1;
 }
 
-int main(void) {
+/* Episodes the policy never trained on (other seeds): random start, noise, one shove of up to
+ * max_shove rad/s. Counts falls; RMS tilt and mean |force| over the episodes that stayed up. */
+static void benchmark(const char *name, double max_shove) {
+    int falls = 0, n = 1000;
+    double tilt2 = 0, effort = 0, steps = 0;
+    for (int e = 0; e < n; e++) {
+        uint32_t seed = 0xC0FFEEu + 104729u * (uint32_t)e;
+        bot_state s = { 0.6 * bot_noise(&seed), 0.4 * bot_noise(&seed),
+                        0.2 * bot_noise(&seed), 0.6 * bot_noise(&seed) };
+        int shove_at = 1000 + (int)((bot_noise(&seed) + 1.0) * 1500.0);
+        double shove = max_shove * bot_noise(&seed), t2 = 0, ef = 0;
+        int t;
+        for (t = 0; t < 5000; t++) {
+            double f = ctrl(&s);
+            if (t == shove_at) s.thd += shove;
+            s.thd += NOISE * bot_noise(&seed);
+            bot_step(&s, f, BOT_DT);
+            if (bot_fallen(&s)) break;
+            t2 += s.th * s.th; ef += fabs(f);
+        }
+        if (t < 5000) falls++; else { tilt2 += t2; effort += ef; steps += 5000; }
+    }
+    printf("  %-14s shoves up to %.1f rad/s: %4d/%d fell, RMS tilt %.4f rad, mean |force| %.2f N\n",
+           name, max_shove, falls, n, steps ? sqrt(tilt2 / steps) : 0, steps ? effort / steps : 0);
+}
+
+static void suite(const char *name) {
     double tilt;
-
+    printf("%s\n", name);
     assert(run(10000, 0, 0, 2000, &tilt) == -1);  /* balances 10 s, survives a shove */
-    printf("balanced 10 s with a shove: worst tilt %.3f rad\n", tilt);
-
-    int fell = run(10000, 0, 10000, -1, &tilt);   /* no controller at all */
-    assert(fell > 0 && fell < 4000);
-    printf("no controller: fell after %d ms\n", fell);
-
+    printf("  balanced 10 s with a shove: worst tilt %.3f rad\n", tilt);
     int survivable = 0;                            /* longest controller outage it rides out */
     for (int gap = 5; gap <= 1000; gap += 5)
         if (run(4000, 1000, gap, -1, &tilt) == -1) survivable = gap; else break;
     assert(survivable >= 20);
-    printf("survives a controller outage of up to %d ms\n", survivable);
+    printf("  survives a controller outage of up to %d ms\n", survivable);
+    benchmark(name, 1.5);
+    benchmark(name, 2.5);
+}
+
+int main(void) {
+    double tilt;
+    int fell = run(10000, 0, 10000, -1, &tilt);   /* no controller at all */
+    assert(fell > 0 && fell < 4000);
+    printf("no controller: fell after %d ms\n", fell);
+
+    ctrl = bot_control; suite("state feedback (hand-designed)");
+    ctrl = bot_policy;  suite("neural policy (trained)");
     return 0;
 }

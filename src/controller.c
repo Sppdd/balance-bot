@@ -10,7 +10,9 @@
 #include <unistd.h>
 #include <sys/dispatch.h>
 #include <sys/neutrino.h>
+#include <sys/syspage.h>
 #include "physics.h"
+#include "policy.h"
 #include "protocol.h"
 
 int main(void) {
@@ -26,18 +28,24 @@ int main(void) {
     }
     if (fd == -1 || coid == -1) { perror("controller: cannot reach the plant"); return 1; }
     int chid = 0, fixed_coid = -1, send_coid = coid;  /* chid 0: the named channel */
+    int law = LAW_NEURAL;
+    double ns_per_cycle = 1e9 / (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
 
     for (;;) {
         imu_sample s;
         if (read(fd, &s, sizeof s) != (ssize_t)sizeof s) { perror("controller: read " IMU_PATH); return 1; }
         bot_state est = { s.x, s.xd, s.th, s.thd };
-        motor_cmd cmd = { .type = MOTOR_CMD, .seq = s.seq, .force = bot_control(&est) };
+        uint64_t t0 = ClockCycles();
+        double force = law == LAW_NEURAL ? bot_policy(&est) : bot_control(&est);
+        uint32_t ns = (uint32_t)((double)(ClockCycles() - t0) * ns_per_cycle);
+        motor_cmd cmd = { .type = MOTOR_CMD, .compute_ns = ns, .seq = s.seq, .force = force };
         motor_reply reply;
         if (MsgSend(send_coid, &cmd, sizeof cmd, &reply, sizeof reply) == -1) { perror("controller: MsgSend"); return 1; }
         if (reply.priority != prio && reply.priority > 0) {
             prio = reply.priority;
             pthread_setschedprio(pthread_self(), prio);
         }
+        law = reply.law;
         if (reply.chid != chid) {  /* the plant moved the motor service to another channel */
             if (reply.chid && fixed_coid == -1)
                 fixed_coid = ConnectAttach(0, reply.pid, reply.chid, _NTO_SIDE_CHANNEL, 0);

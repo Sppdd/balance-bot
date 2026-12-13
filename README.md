@@ -1,7 +1,7 @@
 # Balance Bot
 
-**A self-balancing robot whose control loop runs on QNX 8.0, and a live dashboard that lets you
-try to knock it over.** Shove it, flood every CPU with an "AI vision" workload, kill its
+**A self-balancing robot kept upright by a neural network on QNX 8.0, and a live dashboard that
+lets you try to knock it over.** Shove it, run a real language model on every CPU beside it, kill its
 controller, give it the wrong priority, or turn off priority inheritance in the service it
 depends on, and watch what holds and what doesn't.
 
@@ -24,19 +24,30 @@ breaks when one is removed, as a robot that stands or falls.
 
 ## What it shows
 
-Measured on QNX 8.0 in a hardware-accelerated QEMU virtual machine (2 CPUs) on an Apple
-Silicon Mac. Absolute numbers will differ on real hardware; the contrasts are what matter.
+Measured on QNX 8.0 in a hardware-accelerated QEMU virtual machine (8 CPUs, 8 GB) on an Apple
+Silicon Mac. The AI load is a real language model: Qwen2.5-0.5B-Instruct running in llama.cpp on
+all 8 CPUs at priority 9 (see [Real AI load](#real-ai-load)). Absolute numbers will differ on real
+hardware; the contrasts are what matter.
+
+The robot is balanced by a small neural network trained with reinforcement learning (see
+[Neural balance policy](#neural-balance-policy)); a dashboard switch swaps in a hand-designed
+controller for comparison. The results below hold for both.
 
 | Scenario | Result |
 |---|---|
-| Normal running | Balances; worst sample-to-motor response ~5 µs; no missed 1 ms deadlines |
-| AI load saturating every CPU (priority 9) | Still balances; worst response 1–7 µs; no missed deadlines; survives a shove |
-| Kill the controller (`SIGKILL`) | Supervisor restarts it in **0.89 ms**; one deadline missed; the robot doesn't wobble |
-| Demote the controller to priority 8, below the AI job | 100% of deadlines missed, the motor watchdog cuts power, the robot falls |
-| Restore priority 40 while the AI load still runs | The robot stands up again and balances |
-| Turn off priority inheritance (motor service on a fixed-priority channel at 5), no load | Still balances; worst response ~55 µs |
-| Same, then start the AI load. The controller stays at priority 40 | 100% of deadlines missed: every motor command waits behind the AI job, and the robot falls |
-| Turn priority inheritance back on, AI load still running | The robot recovers; worst response ~5 µs |
+| Normal running | Balances; the network decides in 2.5 µs on average; no missed 1 ms deadlines |
+| Language model on every CPU (priority 9), 163–181 tokens/s | Still balances; worst sample-to-motor response 8–13 µs; no missed deadlines; survives a shove |
+| Kill the controller (`SIGKILL`) | Supervisor restarts it in **0.9 ms**; at most one deadline missed; the robot doesn't wobble |
+| Demote the controller to priority 8, below the AI job | Every deadline missed, the motor watchdog cuts power, the robot falls |
+| Restore priority 40 while the model still runs | The robot stands up again and balances |
+| Turn off priority inheritance (motor service on a fixed-priority channel at 5), no load | Still balances; no missed deadlines |
+| Same, then start the model. The controller stays at priority 40 | Every deadline missed: every motor command waits behind the AI job, and the robot falls |
+| Turn priority inheritance back on, model still running | The robot recovers; worst response under 12 µs |
+
+The model keeps generating text through all of this: the controller takes the CPU for a few
+microseconds every millisecond, and the model gets the rest. Responses are faster with the model
+running than without it: in the virtual machine, an idle CPU sleeps and takes tens of
+microseconds to wake, while a busy one is already awake.
 
 ## How it works
 
@@ -54,16 +65,19 @@ Silicon Mac. Absolute numbers will differ on real hardware; the contrasts are wh
  │   http (prio 12) :8790 ──────────────────────────────────▶ browser dashboard
  └────────────────────────────────────────────┼────────┘        (shove, load, priority, kill)
    controller (prio 40, or 8 when demoted) ◀──┘
-   aiload: one busy thread per CPU at prio 9
+   llmload: a language model (llama.cpp), one thread per CPU at prio 9
+            (aiload, a synthetic busy loop, if no model is installed)
 ```
 
 1. A 1 kHz timer pulse wakes the plant's physics thread, which steps a nonlinear inverted-pendulum
    model of the robot (`src/physics.h`) and publishes a noisy tilt sample.
 2. The controller is blocked in `read("/dev/imu")`. The plant's resource manager holds every read
    and replies to it with the next sample, exactly like a data-ready IMU driver.
-3. The controller computes the motor force (full state feedback) and sends it with `MsgSend` on
-   the plant's `name_attach` channel. A command must answer the latest sample before the next step,
-   or it counts as a missed deadline. Three missed steps in a row and the motor watchdog cuts power.
+3. The controller computes the motor force with the neural network (or the hand-designed law),
+   times it with `ClockCycles()`, and sends both with `MsgSend` on the plant's `name_attach`
+   channel. A command must answer the latest sample before the next step, or it counts as a missed
+   deadline and is dropped: it was computed from stale data. Three missed steps in a row and the
+   motor watchdog cuts power.
 4. The supervisor thread spawns the controller and restarts it the moment `waitpid` reports it dead.
 5. The dashboard changes the controller's priority with `SchedSet()`. A starved controller never
    runs, so it could never read a new priority itself.
@@ -83,12 +97,14 @@ Silicon Mac. Absolute numbers will differ on real hardware; the contrasts are wh
 | Latency measurement | `ClockCycles()`, `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | [`src/plant.c`](src/plant.c) |
 | Priority inheritance on or off | Default channel (receiver inherits the sender's priority) vs. `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`; `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`; `SchedSet` on one thread to release a stuck command | [`src/plant.c`](src/plant.c) `motor()`, `motor_fixed()`, `command()`; [`src/controller.c`](src/controller.c) |
 | Priorities and restarts | `SCHED_FIFO` threads with explicit priorities, `SchedSet`, `posix_spawn`, `waitpid` | [`src/plant.c`](src/plant.c), [`src/protocol.h`](src/protocol.h) |
-| Saturating load | One `SCHED_FIFO` thread per CPU from `_syspage_ptr->num_cpu` | [`src/aiload.c`](src/aiload.c) |
+| Neural balance policy | Inference timed with `ClockCycles()` / `SYSPAGE_ENTRY(qtime)->cycles_per_sec`; balance law chosen through the `MsgReply` | [`src/controller.c`](src/controller.c), [`src/policy.h`](src/policy.h) |
+| Real AI load | `SchedSet(0, 0, SCHED_RR, 9)` before llama.cpp starts, so all its worker threads inherit priority 9; status for the dashboard in POSIX shared memory (`shm_open`, `mmap`) behind a seqlock | [`src/llmload.cpp`](src/llmload.cpp) `main()`, `publish()`; [`src/plant.c`](src/plant.c) `send_ai()` |
+| Synthetic load (no model) | One `SCHED_FIFO` thread per CPU from `_syspage_ptr->num_cpu` | [`src/aiload.c`](src/aiload.c) |
 
 ## Build and run
 
 **Tested with:** QNX SDP 8.0 (`com.qnx.qnx800`, free QNX Everywhere license) · target **QEMU
-`virt`, aarch64le**, image built with `mkqnximage` · toolchain **`qcc -Vgcc_ntoaarch64le`** from the
+`virt`, aarch64le, 8 CPUs, 8 GB**, image built with `mkqnximage` · toolchain **`qcc -Vgcc_ntoaarch64le`** from the
 SDP. The same aarch64le binaries should run on a Raspberry Pi 4 or 5 with the QNX 8.0 quick start
 image; that is untested.
 
@@ -116,24 +132,80 @@ QNX SDP 8.0 has no macOS host tools. This project was developed on an Apple Sili
 copy this folder to `~/Developer/qMora/balance-bot`, then press **Run** in qMora's Projects page.
 `qmora.json` lists the files it copies, and it forwards port 8790 to `http://localhost:8790`.
 
+### Real AI load
+
+Without a model, the AI button runs `aiload`, a synthetic busy loop. To run a real language model
+instead, build `llmload` and copy a model to the target:
+
+```sh
+make llm      # downloads llama.cpp b9006 and QNX's patch, cross-compiles, links build/aarch64le/llmload
+curl -LO https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+scp build/aarch64le/llmload root@<target>:/tmp/balance-bot/
+scp qwen2.5-0.5b-instruct-q4_k_m.gguf root@<target>:/dev/shmem/qwen.gguf   # 491 MB, kept in RAM
+```
+
+`make llm` needs `cmake`, `curl` and `patch` on the host. With qMora on a Mac, whose build
+container has neither `cmake` nor `patch`: run `make llama-src` on the Mac first, then
+`make llm CMAKE=<path to a Linux x86_64 cmake>` in the container. It builds llama.cpp at the version QNX ports
+(tag `b9006`, from QNX's own recipe in
+[qnx-ports/aports `extra/llama.cpp`](https://github.com/qnx-ports/aports/tree/main/extra/llama.cpp))
+with QNX's platform patch, using [`qnx/aarch64le.cmake`](qnx/aarch64le.cmake). QNX's recipe
+builds on a QNX machine; cross-compiling from the SDP needed two more things:
+`-D_QNX_SOURCE` (llama.cpp asks for strict POSIX, which hides the QNX extensions its patch uses)
+and `libsocket` for the socket calls. `libc++` is linked statically because the default image
+doesn't include it. The model lives in `/dev/shmem` because the default image's disk is 63 MB;
+use any path with `./llmload <model.gguf>`. It needs under 1.2 GB of RAM.
+
+Its worker threads busy-wait for work (llama.cpp's `--poll 100`, as a latency-tuned inference
+server runs), so the model leaves no idle CPU for a demoted controller to slip into. With the
+default sleeping workers, the gaps between work items let about 1 in 20 of a demoted
+controller's commands through on 8 CPUs, enough to keep this robot up. Busy-waiting needs
+round-robin scheduling: under `SCHED_FIFO` a spinning worker never yields to a same-priority
+peer that the robot preempted, and generation dropped to 2 tokens/s. `SCHED_RR` time slices hand
+the CPU back: 183 tokens/s.
+
+### Neural balance policy
+
+The controller's default balance law is a neural network: 4 inputs (position, speed, tilt, tilt
+rate), two hidden layers of 16 `tanh` units, one output (motor force), 369 weights in all
+([`src/policy.h`](src/policy.h)). It has a fixed amount of arithmetic, no allocation and no
+data-dependent branches, so it takes the same couple of microseconds every time; the dashboard
+shows its worst inference time each second, against a 1000 µs budget.
+
+It was trained by reinforcement learning on the same physics code the target runs
+([`tools/train_policy.c`](tools/train_policy.c)): evolution strategies (Salimans et al., 2017),
+scored on how long the robot stays up from random starts with sensor noise and random shoves,
+with no expert controller to copy. Training takes about 2 minutes on a laptop CPU, and writes
+the weights to [`src/policy_weights.h`](src/policy_weights.h), compiled into the controller:
+
+```sh
+make policy
+```
+
+On 1000 random episodes it never saw, with shoves up to 2.5 rad/s, neither controller lets the
+robot fall. The network holds it about a third straighter (RMS tilt 0.044 rad against 0.066 rad)
+for about 10% more motor effort.
+
 ### Host test (no QNX needed)
 
 ```sh
 make test
 ```
 
-This checks the physics and the balance law: the robot balances for 10 s and survives a shove,
-falls in about 1.25 s with no controller, and rides out a long controller outage.
+This checks the physics and both balance laws: the robot balances for 10 s and survives a shove,
+falls in about 1.25 s with no controller, rides out a long controller outage, and stays up on
+1000 unseen random episodes.
 
 ## Dashboard controls
 
 | Button | What it does on the target |
 |---|---|
 | ⟵ Shove / Shove ⟶ | Adds 1.5 rad/s of tilt rate, a hard push |
-| Start / Stop AI vision load | Spawns or kills `aiload`: one busy thread per CPU at priority 9 |
+| Start / Stop AI load | Spawns or kills `llmload` (a language model on every CPU at priority 9), or `aiload` without a model |
 | Demote / Restore controller | `SchedSet` to priority 8 (below the AI job) or 40 (above it) |
 | Turn off / on priority inheritance | Sends motor commands to the fixed-priority channel (thread stays at 5) or back to the inheriting one |
 | Kill controller | `SIGKILL`; the supervisor restarts it and reports how long that took |
+| Switch to hand-designed control / to the neural network | Tells the controller, in its next motor reply, which balance law to run |
 | Stand up | Resets the robot upright. A fallen robot also stands up again after 2 s |
 
 ## Layout
@@ -143,9 +215,14 @@ src/physics.h     robot model and balance law (shared by the plant and the host 
 src/protocol.h    names, priorities and message formats
 src/plant.c       physics, /dev/imu, motor channel, supervisor, dashboard server
 src/controller.c  the balance loop
-src/aiload.c      the CPU-saturating "AI vision" workload
+src/policy.h      the neural balance policy (shared by the controller, trainer and host test)
+src/policy_weights.h  its trained weights (generated by make policy)
+tools/train_policy.c  trains the policy by reinforcement learning on src/physics.h
+src/llmload.cpp   the real AI load: a language model (llama.cpp) on every CPU at priority 9
+src/aiload.c      the synthetic AI load, used when no model is installed
+qnx/aarch64le.cmake  CMake toolchain file for cross-compiling llama.cpp with the SDP
 web/dashboard.html  the dashboard (no external dependencies)
-tests/sim_test.c  host test of the physics and balance law
+tests/sim_test.c  host test of the physics and both balance laws
 run.sh            starts everything on the target
 qmora.json        project file for qMora (optional)
 ```
