@@ -111,6 +111,17 @@ static void step_locked(void) {
     }
 
     seq++;
+    if (ai && seq % 100 == 0) {
+        ai->live_xy[0] = (float)body[0].x;
+        ai->live_xy[1] = (float)body[1].x;
+        ai->live_target[0] = (float)target[0];
+        ai->live_target[1] = (float)target[1];
+        ai->live_lean = (float)hypot(body[0].th, body[1].th);
+        ai->live_upright = fallen ? 0.0f : (float)((seq - upright_since) * BOT_DT);
+        ai->live_missed = (uint32_t)missed;
+        ai->live_falls = falls;
+        ai->live_fallen = fallen;
+    }
     imu_sample s = { .seq = seq };
     for (int a = 0; a < 2; a++) {
         s.axis[a].x = body[a].x;

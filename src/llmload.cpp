@@ -3,6 +3,7 @@
  * genuine neural-network inference instead of a synthetic busy loop. The plant starts it from
  * the dashboard; it writes its throughput and latest text to AI_STATUS for the dashboard. */
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -19,16 +20,6 @@ extern "C" {
 #include "protocol.h"
 }
 
-static const char *QUESTIONS[] = {
-    "You are the vision assistant of a warehouse robot. In three sentences, describe what you "
-    "would check before driving through a crowded aisle.",
-    "You are a hospital delivery robot. In three sentences, explain how you yield to a nurse "
-    "pushing a bed in a narrow corridor.",
-    "You are a factory robot arm. In three sentences, describe what you do when a person steps "
-    "into your work cell.",
-    "You are a self-balancing robot. In three sentences, explain why your balance loop must "
-    "always run before your AI.",
-};
 
 /* Steering: the model turns a typed command into an intent, and this code turns the intent
  * into a position. A small model names a place or a relative move reliably, but gets
@@ -82,6 +73,62 @@ static bool steer_target(const std::string &answer, const float at[2], float xy[
     xy[0] += right;
     xy[1] += forward;
     return true;
+}
+
+static const char *nearest_place(float x, float y, float *dist) {
+    const char *name = PLACES[0].name;
+    *dist = 1e9f;
+    for (auto &p : PLACES) {
+        float d = hypotf(x - p.x, y - p.y);
+        if (d < *dist) { *dist = d; name = p.name; }
+    }
+    return name;
+}
+
+/* The robot's state in words, worked out here: the model only phrases it. */
+static std::string status_facts(const ai_status *s) {
+    char buf[320];
+    if (s->live_fallen) {
+        snprintf(buf, sizeof buf, "I have just fallen over and am standing back up. Fallen %u times so far.",
+                 s->live_falls);
+        return buf;
+    }
+    float d, dt;
+    const char *at = nearest_place(s->live_xy[0], s->live_xy[1], &d);
+    const char *to = nearest_place(s->live_target[0], s->live_target[1], &dt);
+    float go = hypotf(s->live_target[0] - s->live_xy[0], s->live_target[1] - s->live_xy[1]);
+    int n = d < 0.15f ? snprintf(buf, sizeof buf, "At the %s. ", at)
+                      : snprintf(buf, sizeof buf, "%.1f m from the %s. ", d, at);
+    if (go < 0.2f) n += snprintf(buf + n, sizeof buf - n, "Holding position. ");
+    else n += snprintf(buf + n, sizeof buf - n, "Heading for %s%s, %.1f m to go. ",
+                       dt < 0.3f ? "the " : "a spot near the ", to, go);
+    snprintf(buf + n, sizeof buf - n, "Leaning %.1f degrees. Balanced for %.0f s. %u missed deadlines. Fallen %u times.",
+             s->live_lean * 57.2958f, s->live_upright, s->live_missed, s->live_falls);
+    return buf;
+}
+
+/* shortcut: ChatML is Qwen's chat format; another model family needs its own template. */
+static std::string narrate_prompt(const std::string &facts) {
+    static const char *sys =
+        "You are the voice of a ball-balancing robot in a room. Say how you are doing as the "
+        "robot, in the first person, in one short sentence of at most 15 words. Use only the "
+        "facts given. No lists, no markdown.";
+    static const char *shots[][2] = {
+        { "At the dock. Holding position. Leaning 0.4 degrees. Balanced for 12 s. 0 missed deadlines. Fallen 0 times.",
+          "Parked at the dock, steady and upright." },
+        { "0.6 m from the centre. Heading for the window, 1.4 m to go. Leaning 2.1 degrees. Balanced for 40 s. 0 missed deadlines. Fallen 1 times.",
+          "Rolling toward the window, 1.4 metres left to go." },
+        { "1.2 m from the table. Heading for the door, 2.9 m to go. Leaning 6.3 degrees. Balanced for 75 s. 0 missed deadlines. Fallen 0 times.",
+          "Leaning into it on my way to the door." },
+        { "0.3 m from the door. Holding position. Leaning 0.9 degrees. Balanced for 8 s. 0 missed deadlines. Fallen 2 times.",
+          "Holding still just beside the door." },
+        { "I have just fallen over and am standing back up. Fallen 1 times so far.",
+          "I fell over, standing back up now." },
+    };
+    std::string p = std::string("<|im_start|>system\n") + sys + "<|im_end|>\n";
+    for (auto &s : shots)
+        p += std::string("<|im_start|>user\n") + s[0] + "<|im_end|>\n<|im_start|>assistant\n" + s[1] + "<|im_end|>\n";
+    return p + "<|im_start|>user\n" + facts + "<|im_end|>\n<|im_start|>assistant\n";
 }
 
 static double now_s() {
@@ -144,16 +191,16 @@ int main(int argc, char **argv) {
 
     llama_sampler *chat = llama_sampler_chain_init(llama_sampler_chain_default_params());
     llama_sampler_chain_add(chat, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(chat, llama_sampler_init_temp(0.7f));
+    llama_sampler_chain_add(chat, llama_sampler_init_temp(0.5f));
     llama_sampler_chain_add(chat, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     uint32_t cmd_seen = status ? __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE) : 0;
     auto new_command = [&] { return status && __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE) != cmd_seen; };
 
     unsigned long long total = 0, win_tokens = 0;
-    double tps = 0, win_t = now_s();
+    double tps = 0, win_gen = 0;  /* generation speed: time spent producing tokens, not reading prompts */
     /* Generates an answer to a ChatML prompt, publishing every token so the dashboard streams it.
-     * A background question stops as soon as a command arrives. */
+     * A status line stops as soon as a command arrives. */
     auto generate = [&](const std::string &prompt, llama_sampler *smpl, const char *label,
                         int max_tokens, bool yield_to_command) -> std::string {
         std::vector<llama_token> toks(prompt.size() + 8);
@@ -166,6 +213,7 @@ int main(int argc, char **argv) {
         llama_token tok;
         for (int generated = 0; generated < max_tokens; generated++) {
             if (yield_to_command && new_command()) break;
+            double t0 = now_s();
             if (llama_decode(ctx, batch)) break;
             tok = llama_sampler_sample(smpl, ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
@@ -174,11 +222,10 @@ int main(int argc, char **argv) {
             if (len > 0) answer.append(piece, len);
             total++;
             batch = llama_batch_get_one(&tok, 1);
-            double t = now_s();
-            if (t - win_t >= 0.5) {  /* tokens per second over the last half second */
-                tps = (total - win_tokens) / (t - win_t);
-                win_t = t;
-                win_tokens = total;
+            if (generated > 0) {  /* the first step reads the prompt */
+                win_gen += now_s() - t0;
+                win_tokens++;
+                if (win_gen >= 0.5) { tps = win_tokens / win_gen; win_gen = 0; win_tokens = 0; }
             }
             publish(tps, total, label, answer);
         }
@@ -186,7 +233,7 @@ int main(int argc, char **argv) {
         return answer;
     };
 
-    for (unsigned q = 0;; ) {
+    for (;;) {
         if (new_command()) {
             cmd_seen = __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE);
             char command[sizeof status->command], label[sizeof status->question];
@@ -208,9 +255,8 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        /* shortcut: ChatML is Qwen's chat format; another model family needs its own template. */
-        generate(std::string("<|im_start|>user\n") + QUESTIONS[q] + "<|im_end|>\n<|im_start|>assistant\n",
-                 chat, QUESTIONS[q], 200, true);
-        q = (q + 1) % (sizeof QUESTIONS / sizeof *QUESTIONS);
+        /* Between commands the robot says how it is doing, from its live state. */
+        std::string facts = status ? status_facts(status) : "Holding position.";
+        generate(narrate_prompt(facts), chat, ("Status: " + facts).c_str(), 40, true);
     }
 }

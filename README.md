@@ -221,6 +221,13 @@ The command reaches llmload through the same shared memory as its status, and th
 back the same way: the plant's physics thread picks it up with one atomic load per step, without
 a system call or a lock. Clicking the floor sets a target directly, without the model.
 
+Between commands the robot says how it is doing, in one sentence: "Rolling toward the window,
+1.4 metres left to go", or "I fell over, standing back up now". Ten times a second the physics
+thread copies its position, target, lean and counters into the same shared memory; llmload turns
+them into plain facts (nearest place, distance to go) and the model only phrases them, so it
+cannot invent a position. That keeps every CPU busy with real inference, and the text on screen
+is about the robot.
+
 ### Host test (no QNX needed)
 
 ```sh

@@ -68,6 +68,11 @@ typedef struct {
      * plant checks and clamps it: the model never drives the motor. */
     uint32_t target_seq;
     float target[2];
+
+    /* Plant -> llmload: the robot's state, ten times a second, for the robot to talk about.
+     * shortcut: no lock, so a read may mix two snapshots; fine for a spoken status line. */
+    float live_xy[2], live_target[2], live_lean, live_upright;  /* m, m, rad, s */
+    uint32_t live_missed, live_falls, live_fallen;
 } ai_status;
 
 #endif
