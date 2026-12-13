@@ -42,6 +42,7 @@ typedef struct {
     int32_t chid;      /* where to send the next command: 0 = PLANT_NAME (priority inheritance),
                           else the plant's _NTO_CHF_FIXED_PRIORITY channel */
     int32_t law;       /* which balance law to use: LAW_NEURAL or LAW_STATE_FEEDBACK */
+    double target;     /* m: where the robot should be, already clamped to +-BOT_TARGET_MAX */
 } motor_reply;
 
 #define LAW_STATE_FEEDBACK 0  /* hand-designed full state feedback, physics.h bot_control() */
@@ -55,6 +56,17 @@ typedef struct {
     uint64_t tokens;         /* tokens generated since llmload started */
     char question[384];
     char answer[2048];
+
+    /* Plant -> llmload: a command typed in the dashboard. The plant writes command and cmd_x,
+     * then bumps cmd_seq (release); llmload reads cmd_seq (acquire), then the rest. */
+    uint32_t cmd_seq;
+    float cmd_x;             /* m: where the robot was when the command was sent */
+    char command[192];
+
+    /* llmload -> plant: where the model wants the robot. target first, then target_seq. The
+     * plant checks and clamps it: the model never drives the motor. */
+    uint32_t target_seq;
+    float target;
 } ai_status;
 
 #endif

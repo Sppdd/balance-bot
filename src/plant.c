@@ -10,6 +10,7 @@
  *   supervisor (prio 55)  spawns ./controller and restarts it the moment it dies
  *   http       (prio 12)  the dashboard and its controls on port 8790
  */
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -51,6 +52,9 @@ static double force, pending_shove, cps;
 static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
 static int fallen, want_prio = PRIO_CTRL_HIGH;
 static int law = LAW_NEURAL;          /* the balance law the dashboard chose */
+static double target;                 /* m: where the robot should go (dashboard or language model) */
+static ai_status *ai;                 /* shared with llmload: its status, commands and targets */
+static uint32_t ai_target_seen;
 static double win_inf_max, win_inf_sum; /* the controller's compute time, this window (µs) */
 static double last_inf_max = -1, last_inf_avg = -1;
 static int inherit = 1;               /* 0: motor commands go to the fixed-priority channel */
@@ -74,8 +78,17 @@ static void stand_up_locked(void) {
     upright_since = seq;
 }
 
+/* The trust boundary for targets: from the dashboard or from the language model alike. */
+static void set_target_locked(double x) {
+    if (isfinite(x)) target = x > BOT_TARGET_MAX ? BOT_TARGET_MAX : x < -BOT_TARGET_MAX ? -BOT_TARGET_MAX : x;
+}
+
 /* One physics step: called by the physics thread on every timer pulse, with mtx held. */
 static void step_locked(void) {
+    if (ai) {  /* a new target from llmload: one atomic load per step, no system call */
+        uint32_t ts = __atomic_load_n(&ai->target_seq, __ATOMIC_ACQUIRE);
+        if (ts != ai_target_seen) { ai_target_seen = ts; set_target_locked(ai->target); }
+    }
     /* The command answering the previous sample had to arrive before this step. */
     if (seq) {
         if (last_cmd_seq == seq) on_time++;
@@ -169,6 +182,7 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
     }
     reply.priority = want_prio;
     reply.law = law;
+    reply.target = target;
     reply.chid = inherit ? 0 : fixed_chid;
     pthread_mutex_unlock(&mtx);
     MsgReply(rcvid, EOK, &reply, sizeof reply);
@@ -278,31 +292,24 @@ static void send_state(int fd) {
         "{\"t\":%.3f,\"x\":%.4f,\"th\":%.4f,\"force\":%.2f,\"fallen\":%d,\"prio\":%d,"
         "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
         "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
-        "\"upright\":%.1f,\"inherit\":%d,\"llm\":%d,\"law\":%d,\"inf_max\":%.2f,\"inf_avg\":%.2f}",
+        "\"upright\":%.1f,\"inherit\":%d,\"llm\":%d,\"law\":%d,\"inf_max\":%.2f,\"inf_avg\":%.2f,"
+        "\"target\":%.2f}",
         seq * BOT_DT, body.x, body.th, force, fallen, want_prio,
         (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
         (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
         (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
-        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg);
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg, target);
     pthread_mutex_unlock(&mtx);
     respond(fd, "200 OK", "application/json", js, (size_t)n);
 }
 
 /* llmload's status as text: "tokens/s tokens", the question, then the answer so far. */
 static void send_ai(int fd) {
-    static ai_status *st;
+    ai_status *st = ai;
     static char buf[sizeof(ai_status) + 64];
     size_t n = 0;
-    if (!st) {
-        int sfd = shm_open(AI_SHM, O_RDONLY, 0);
-        if (sfd != -1) {
-            void *p = mmap(NULL, sizeof *st, PROT_READ, MAP_SHARED, sfd, 0);
-            if (p != MAP_FAILED) st = p;
-            close(sfd);
-        }
-    }
     for (int tries = 0; st && load_pid && load_llm && tries < 10; tries++) {
-        ai_status copy;
+        static ai_status copy;
         uint32_t s1 = __atomic_load_n(&st->seq, __ATOMIC_ACQUIRE);
         memcpy(&copy, st, sizeof copy);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -352,6 +359,24 @@ static void command(const char *q) {
     else if (!strcmp(q, "a=reset")) stand_up_locked();
     else if (!strcmp(q, "a=law_nn")) law = LAW_NEURAL;
     else if (!strcmp(q, "a=law_sf")) law = LAW_STATE_FEEDBACK;
+    else if (!strncmp(q, "a=goto&x=", 9)) set_target_locked(strtod(q + 9, NULL));
+    else if (!strncmp(q, "a=say&t=", 8) && ai && load_pid && load_llm) {
+        /* URL-decode the command for llmload, keeping printable ASCII only: it goes into a prompt. */
+        char *o = ai->command, *end = ai->command + sizeof ai->command - 1;
+        for (const char *p = q + 8; *p && o < end; p++) {
+            int c = (unsigned char)*p;
+            if (c == '+') c = ' ';
+            else if (c == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+                char hex[3] = { p[1], p[2], 0 };
+                c = (int)strtol(hex, NULL, 16);
+                p += 2;
+            }
+            if (c >= 32 && c < 127) *o++ = (char)c;
+        }
+        *o = 0;
+        ai->cmd_x = (float)body.x;
+        __atomic_store_n(&ai->cmd_seq, ai->cmd_seq + 1, __ATOMIC_RELEASE);
+    }
     pthread_mutex_unlock(&mtx);
 }
 
@@ -401,6 +426,16 @@ int main(void) {
     cps = (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
     signal(SIGPIPE, SIG_IGN);
     stand_up_locked();
+
+    /* Shared memory for llmload, created here so the physics thread never makes a system call
+     * for it. It outlives the plant in /dev/shmem: an old target there is not a new one. */
+    int sfd = shm_open(AI_SHM, O_RDWR | O_CREAT, 0644);
+    if (sfd != -1 && ftruncate(sfd, sizeof(ai_status)) == 0) {
+        void *p = mmap(NULL, sizeof(ai_status), PROT_READ | PROT_WRITE, MAP_SHARED, sfd, 0);
+        if (p != MAP_FAILED) { ai = p; ai_target_seen = __atomic_load_n(&ai->target_seq, __ATOMIC_ACQUIRE); }
+    }
+    if (sfd != -1) close(sfd);
+    if (!ai) perror("plant: shared memory for the AI job");
 
     name_attach_t *att = name_attach(NULL, PLANT_NAME, 0);
     if (!att) { perror("plant: name_attach"); return 1; }

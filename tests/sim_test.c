@@ -59,6 +59,28 @@ static void benchmark(const char *name, double max_shove) {
            name, max_shove, falls, n, steps ? sqrt(tilt2 / steps) : 0, steps ? effort / steps : 0);
 }
 
+/* Sends the robot to +1.5 m, then to -1.5 m, then home, as llmload's targets would. Returns the
+ * worst tilt, or -1 if it fell; *err is how far from each target it ended up, worst case. */
+static double follow(double *err) {
+    bot_state s = {0};
+    uint32_t seed = 777;
+    double ref = 0, worst = 0, targets[] = { 1.5, -1.5, 0.0 };
+    *err = 0;
+    for (int k = 0; k < 3; k++) {
+        for (int t = 0; t < 12000; t++) {  /* 12 s per leg: 7.5 s of travel, then settle */
+            double v = bot_ref_step(&ref, targets[k]);
+            bot_state e = { s.x - ref, s.xd - v, s.th, s.thd };
+            double f = ctrl(&e);
+            s.thd += NOISE * bot_noise(&seed);
+            bot_step(&s, f, BOT_DT);
+            if (bot_fallen(&s)) return -1;
+            if (fabs(s.th) > worst) worst = fabs(s.th);
+        }
+        if (fabs(s.x - targets[k]) > *err) *err = fabs(s.x - targets[k]);
+    }
+    return worst;
+}
+
 static void suite(const char *name) {
     double tilt;
     printf("%s\n", name);
@@ -71,6 +93,9 @@ static void suite(const char *name) {
     printf("  survives a controller outage of up to %d ms\n", survivable);
     benchmark(name, 1.5);
     benchmark(name, 2.5);
+    double err, worst = follow(&err);
+    assert(worst >= 0 && err < 0.05);
+    printf("  drives to +1.5 m, -1.5 m and home: ends within %.3f m of each, worst tilt %.3f rad\n", err, worst);
 }
 
 int main(void) {

@@ -1,7 +1,8 @@
 # Balance Bot
 
 **A self-balancing robot kept upright by a neural network on QNX 8.0, and a live dashboard that
-lets you try to knock it over.** Shove it, run a real language model on every CPU beside it, kill its
+lets you talk to it and try to knock it over.** Type "go to the window" and an on-device
+language model turns it into a target while the network drives there. Shove it, run a real language model on every CPU beside it, kill its
 controller, give it the wrong priority, or turn off priority inheritance in the service it
 depends on, and watch what holds and what doesn't.
 
@@ -43,6 +44,8 @@ controller for comparison. The results below hold for both.
 | Turn off priority inheritance (motor service on a fixed-priority channel at 5), no load | Still balances; no missed deadlines |
 | Same, then start the model. The controller stays at priority 40 | Every deadline missed: every motor command waits behind the AI job, and the robot falls |
 | Turn priority inheritance back on, model still running | The robot recovers; worst response under 12 µs |
+| Type a command ("go to the dock") | The model picks a target in about 0.9 s; the network drives there and stops within 4 cm |
+| Kill the controller or stand the robot up away from the centre | The new controller anchors to where the robot is, then heads for the target; no fall |
 
 The model keeps generating text through all of this: the controller takes the CPU for a few
 microseconds every millisecond, and the model gets the rest. Responses are faster with the model
@@ -98,6 +101,7 @@ microseconds to wake, while a busy one is already awake.
 | Priority inheritance on or off | Default channel (receiver inherits the sender's priority) vs. `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`; `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`; `SchedSet` on one thread to release a stuck command | [`src/plant.c`](src/plant.c) `motor()`, `motor_fixed()`, `command()`; [`src/controller.c`](src/controller.c) |
 | Priorities and restarts | `SCHED_FIFO` threads with explicit priorities, `SchedSet`, `posix_spawn`, `waitpid` | [`src/plant.c`](src/plant.c), [`src/protocol.h`](src/protocol.h) |
 | Neural balance policy | Inference timed with `ClockCycles()` / `SYSPAGE_ENTRY(qtime)->cycles_per_sec`; balance law chosen through the `MsgReply` | [`src/controller.c`](src/controller.c), [`src/policy.h`](src/policy.h) |
+| Language commands and targets | The same shared memory both ways: the plant writes the command and bumps a counter with `__atomic_store_n(..., __ATOMIC_RELEASE)`; llmload writes the target back; the physics thread reads it with one `__atomic_load_n` per step and clamps it | [`src/plant.c`](src/plant.c) `step_locked()`, `set_target_locked()`, `command()`; [`src/llmload.cpp`](src/llmload.cpp) `steer_prompt()`, `steer_target()` |
 | Real AI load | `SchedSet(0, 0, SCHED_RR, 9)` before llama.cpp starts, so all its worker threads inherit priority 9; status for the dashboard in POSIX shared memory (`shm_open`, `mmap`) behind a seqlock | [`src/llmload.cpp`](src/llmload.cpp) `main()`, `publish()`; [`src/plant.c`](src/plant.c) `send_ai()` |
 | Synthetic load (no model) | One `SCHED_FIFO` thread per CPU from `_syspage_ptr->num_cpu` | [`src/aiload.c`](src/aiload.c) |
 
@@ -174,8 +178,9 @@ shows its worst inference time each second, against a 1000 µs budget.
 
 It was trained by reinforcement learning on the same physics code the target runs
 ([`tools/train_policy.c`](tools/train_policy.c)): evolution strategies (Salimans et al., 2017),
-scored on how long the robot stays up from random starts with sensor noise and random shoves,
-with no expert controller to copy. Training takes about 2 minutes on a laptop CPU, and writes
+scored on how well the robot stays up and reaches a target from random starts, with sensor
+noise, random shoves and a new target partway through each episode, and with no expert
+controller to copy. Training takes about 4 minutes on a laptop CPU, and writes
 the weights to [`src/policy_weights.h`](src/policy_weights.h), compiled into the controller:
 
 ```sh
@@ -183,8 +188,30 @@ make policy
 ```
 
 On 1000 random episodes it never saw, with shoves up to 2.5 rad/s, neither controller lets the
-robot fall. The network holds it about a third straighter (RMS tilt 0.044 rad against 0.066 rad)
-for about 10% more motor effort.
+robot fall. The network holds it about 18% straighter (RMS tilt 0.054 rad against 0.066 rad) for
+about 30% more motor effort, and both drive to targets across the track and stop within 4 cm.
+
+### Talking to the robot
+
+With the AI load running, the box under the robot takes a command in plain English. The two
+AIs split the work the way robots that use language models do:
+
+- **The language model decides where to go, about once a second, at priority 9.** It turns the
+  command into an intent, never a motor force. A grammar (GBNF) forces its reply into
+  `{"place": "dock" | "window" | "centre" | "left end" | "right end" | "here", "move": <metres>,
+  "say": "..."}`, and llmload works out the position. A 0.5B model names a place or a relative
+  move reliably but gets arithmetic like "half a metre right of 0.5" wrong, so it never does any.
+  It got 14 of 16 test commands right, including 4 phrasings that appear nowhere in its prompt;
+  the misses sent the robot to the wrong spot, never off the track.
+- **The plant checks the target** (a finite number, clamped to ±1.8 m) before anything uses it.
+  The language model never drives the motor.
+- **The neural network drives there, every millisecond, at priority 40.** The controller moves
+  a reference toward the target at 0.4 m/s and balances about it, so the network sees errors no
+  bigger than those it was trained on.
+
+The command reaches llmload through the same shared memory as its status, and the target comes
+back the same way: the plant's physics thread picks it up with one atomic load per step, without
+a system call or a lock. Clicking the floor sets a target directly, without the model.
 
 ### Host test (no QNX needed)
 
@@ -193,8 +220,8 @@ make test
 ```
 
 This checks the physics and both balance laws: the robot balances for 10 s and survives a shove,
-falls in about 1.25 s with no controller, rides out a long controller outage, and stays up on
-1000 unseen random episodes.
+falls in about 1.25 s with no controller, rides out a long controller outage, stays up on 1000
+unseen random episodes, and drives to +1.5 m, −1.5 m and back.
 
 ## Dashboard controls
 
@@ -205,6 +232,8 @@ falls in about 1.25 s with no controller, rides out a long controller outage, an
 | Demote / Restore controller | `SchedSet` to priority 8 (below the AI job) or 40 (above it) |
 | Turn off / on priority inheritance | Sends motor commands to the fixed-priority channel (thread stays at 5) or back to the inheriting one |
 | Kill controller | `SIGKILL`; the supervisor restarts it and reports how long that took |
+| Command box and examples | Sends the text to the language model, which sets a target (needs the AI load running) |
+| Click the floor | Sets the target there directly |
 | Switch to hand-designed control / to the neural network | Tells the controller, in its next motor reply, which balance law to run |
 | Stand up | Resets the robot upright. A fallen robot also stands up again after 2 s |
 

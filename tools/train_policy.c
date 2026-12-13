@@ -15,8 +15,8 @@
 #include "../src/policy.h"
 
 #define POP      64      /* nudges per iteration, in +/- pairs */
-#define EPISODES 6       /* episodes per score, the same for every nudge in an iteration */
-#define EP_STEPS 5000    /* 5 s at 1 kHz */
+#define EPISODES 10      /* episodes per score, the same for every nudge in an iteration */
+#define EP_STEPS 8000    /* 8 s at 1 kHz: time to reach a target across the track */
 #define SIGMA    0.05
 #define LR       0.03
 #define ITERS    400
@@ -27,21 +27,28 @@ static double gauss(uint32_t *seed) {  /* Box-Muller on the shared xorshift */
     return sqrt(-2.0 * log(u)) * cos(6.283185307179586 * v);
 }
 
-/* One episode: random start, the plant's noise, one random shove. Reward per step for staying
- * up, minus tilt, distance from the centre and effort. A fall ends the episode early. */
+/* One episode: random start, the plant's noise, one random shove, and halfway through a new
+ * target position anywhere on the track, approached the way the controller does it (a moving
+ * reference, src/physics.h bot_ref_step). The policy sees its state relative to the reference.
+ * Reward per step for staying up, minus tilt, distance from the reference and effort. A fall
+ * ends the episode early. */
 static double episode(const double *w, uint32_t seed) {
     bot_state s = { 0.6 * bot_noise(&seed), 0.4 * bot_noise(&seed),
                     0.2 * bot_noise(&seed), 0.6 * bot_noise(&seed) };
     int shove_at = 1000 + (int)((bot_noise(&seed) + 1.0) * 1500.0);
-    double shove = 1.5 * bot_noise(&seed), total = 0;
+    double shove = 1.5 * bot_noise(&seed), total = 0, ref = 0, target = 0;
+    double new_target = BOT_TARGET_MAX * bot_noise(&seed);
     for (int t = 0; t < EP_STEPS; t++) {
-        double f = policy_eval(w, &s);
+        if (t == EP_STEPS / 4) target = new_target;
+        double v = bot_ref_step(&ref, target);
+        bot_state e = { s.x - ref, s.xd - v, s.th, s.thd };
+        double f = policy_eval(w, &e);
         if (t == shove_at) s.thd += shove;
         s.thd += NOISE * bot_noise(&seed);
         bot_step(&s, f, BOT_DT);
         if (bot_fallen(&s)) return total - 1000.0;
-        double fx = s.x / BOT_TRACK_M, fth = s.th / BOT_FALL_RAD, ff = f / BOT_FMAX;
-        total += 1.0 - 0.6 * fx * fx - 2.0 * fth * fth - 0.05 * ff * ff - 0.01 * s.xd * s.xd;
+        double fx = e.x / 1.0, fth = s.th / BOT_FALL_RAD, ff = f / BOT_FMAX;
+        total += 1.0 - 0.5 * fx * fx - 2.0 * fth * fth - 0.05 * ff * ff - 0.01 * e.xd * e.xd;
     }
     return total;
 }

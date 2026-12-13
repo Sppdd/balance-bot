@@ -45,6 +45,20 @@ static inline int bot_fallen(const bot_state *s) {
     return fabs(s->th) > BOT_FALL_RAD || fabs(s->x) > BOT_TRACK_M;
 }
 
+/* The target position the robot may be sent to: the floor ends at BOT_TRACK_M. */
+#define BOT_TARGET_MAX 1.8
+#define BOT_REF_SPEED  0.4  /* m/s: how fast the reference moves toward a new target */
+
+/* Moves the reference *ref one step toward target at BOT_REF_SPEED. Returns its speed, which the
+ * controller subtracts from the robot's speed: both laws balance about (ref, ref speed). */
+static inline double bot_ref_step(double *ref, double target) {
+    double t = target > BOT_TARGET_MAX ? BOT_TARGET_MAX : target < -BOT_TARGET_MAX ? -BOT_TARGET_MAX : target;
+    double d = t - *ref, max = BOT_REF_SPEED * BOT_DT;
+    double v = d > max ? BOT_REF_SPEED : d < -max ? -BOT_REF_SPEED : d / BOT_DT;
+    *ref += v * BOT_DT;
+    return v;
+}
+
 /* Full state feedback. Gains place the linearised closed-loop poles at -2.5, -3.5, -9, -11. */
 static inline double bot_control(const bot_state *s) {
     return bot_clamp(44.299 * s->x + 39.325 * s->xd + 147.68 * s->th + 31.395 * s->thd);

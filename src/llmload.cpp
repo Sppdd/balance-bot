@@ -30,6 +30,53 @@ static const char *QUESTIONS[] = {
     "always run before your AI.",
 };
 
+/* Steering: the model turns a typed command into an intent, and this code turns the intent
+ * into a position. A small model names a place or a relative move reliably, but gets
+ * arithmetic like "half a metre right of 0.5" wrong, so it never does any: a grammar (GBNF)
+ * forces its reply into {"place": "<one of PLACES>", "move": <signed metres>, "say": "..."}. */
+static const struct { const char *name; float x; } PLACES[] = {
+    { "dock", -1.5f }, { "window", 1.5f }, { "centre", 0.0f },
+    { "left end", -1.8f }, { "right end", 1.8f },
+};
+static const char *STEER_GRAMMAR =
+    "root ::= \"{\\\"place\\\": \\\"\" place \"\\\", \\\"move\\\": \" num \", \\\"say\\\": \\\"\" text \"\\\"}\"\n"
+    "place ::= \"here\" | \"dock\" | \"window\" | \"centre\" | \"left end\" | \"right end\"\n"
+    "num ::= \"-\"? [0-3] \".\" [0-9]\n"
+    "text ::= [^\"\\\\\\n]+\n";
+
+static std::string steer_prompt(const char *command) {
+    static const char *sys =
+        "You steer a self-balancing robot along a straight track. Places on the track: the dock "
+        "(left), the window (right), the centre, the left end, the right end. Turn the operator's "
+        "command into JSON. place is where to go, or \"here\" for a move from where the robot is. "
+        "move is metres to move after that: positive is right, negative is left, 0.0 for none; "
+        "\"a little\" is 0.3. say is one short sentence for the operator.";
+    static const char *shots[][2] = {
+        { "go to the window", "{\"place\": \"window\", \"move\": 0.0, \"say\": \"Rolling to the window.\"}" },
+        { "move half a metre to the left", "{\"place\": \"here\", \"move\": -0.5, \"say\": \"Moving half a metre left.\"}" },
+        { "come back to the middle", "{\"place\": \"centre\", \"move\": 0.0, \"say\": \"Returning to the centre.\"}" },
+        { "nudge a little to the right", "{\"place\": \"here\", \"move\": 0.3, \"say\": \"Nudging right.\"}" },
+        { "park at the dock", "{\"place\": \"dock\", \"move\": 0.0, \"say\": \"Parking at the dock.\"}" },
+        { "drive two metres right", "{\"place\": \"here\", \"move\": 2.0, \"say\": \"Driving two metres right.\"}" },
+    };
+    std::string p = std::string("<|im_start|>system\n") + sys + "<|im_end|>\n";
+    for (auto &s : shots)
+        p += std::string("<|im_start|>user\n") + s[0] + "<|im_end|>\n<|im_start|>assistant\n" + s[1] + "<|im_end|>\n";
+    return p + "<|im_start|>user\n" + command + "<|im_end|>\n<|im_start|>assistant\n";
+}
+
+/* The position an intent means, from where the robot is now. Returns false if it means none. */
+static bool steer_target(const std::string &answer, float at, float *x) {
+    char place[16];
+    float move;
+    if (sscanf(answer.c_str(), "{\"place\": \"%15[^\"]\", \"move\": %f", place, &move) != 2) return false;
+    float base = at;
+    for (auto &p : PLACES)
+        if (!strcmp(place, p.name)) base = p.x;
+    *x = base + move;
+    return true;
+}
+
 static double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -88,35 +135,36 @@ int main(int argc, char **argv) {
     if (!tp) { fprintf(stderr, "llmload: cannot create the thread pool\n"); return 1; }
     llama_attach_threadpool(ctx, tp, tp);
 
-    llama_sampler *smpl = llama_sampler_chain_init(llama_sampler_chain_default_params());
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
-    llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    llama_sampler *chat = llama_sampler_chain_init(llama_sampler_chain_default_params());
+    llama_sampler_chain_add(chat, llama_sampler_init_top_k(40));
+    llama_sampler_chain_add(chat, llama_sampler_init_temp(0.7f));
+    llama_sampler_chain_add(chat, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+
+    uint32_t cmd_seen = status ? __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE) : 0;
+    auto new_command = [&] { return status && __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE) != cmd_seen; };
 
     unsigned long long total = 0, win_tokens = 0;
     double tps = 0, win_t = now_s();
-    for (unsigned q = 0;; q = (q + 1) % (sizeof QUESTIONS / sizeof *QUESTIONS)) {
-        /* shortcut: ChatML is Qwen's chat format; another model family needs its own template. */
-        std::string prompt = std::string("<|im_start|>user\n") + QUESTIONS[q] +
-                             "<|im_end|>\n<|im_start|>assistant\n";
+    /* Generates an answer to a ChatML prompt, publishing every token so the dashboard streams it.
+     * A background question stops as soon as a command arrives. */
+    auto generate = [&](const std::string &prompt, llama_sampler *smpl, const char *label,
+                        int max_tokens, bool yield_to_command) -> std::string {
         std::vector<llama_token> toks(prompt.size() + 8);
         int n = llama_tokenize(vocab, prompt.c_str(), prompt.size(), toks.data(), toks.size(), true, true);
-        if (n < 0) { fprintf(stderr, "llmload: prompt too long\n"); return 1; }
+        std::string answer;
+        if (n < 0) return answer;
         toks.resize(n);
-
         llama_memory_clear(llama_get_memory(ctx), true);
         llama_batch batch = llama_batch_get_one(toks.data(), toks.size());
-        std::string answer;
         llama_token tok;
-        int generated = 0;
-        while (generated < 200) {
+        for (int generated = 0; generated < max_tokens; generated++) {
+            if (yield_to_command && new_command()) break;
             if (llama_decode(ctx, batch)) break;
             tok = llama_sampler_sample(smpl, ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
             char piece[128];
             int len = llama_token_to_piece(vocab, tok, piece, sizeof piece, 0, false);
             if (len > 0) answer.append(piece, len);
-            generated++;
             total++;
             batch = llama_batch_get_one(&tok, 1);
             double t = now_s();
@@ -125,8 +173,36 @@ int main(int argc, char **argv) {
                 win_t = t;
                 win_tokens = total;
             }
-            publish(tps, total, QUESTIONS[q], answer);  /* every token, so the text streams */
+            publish(tps, total, label, answer);
         }
-        publish(tps, total, QUESTIONS[q], answer);
+        publish(tps, total, label, answer);
+        return answer;
+    };
+
+    for (unsigned q = 0;; ) {
+        if (new_command()) {
+            cmd_seen = __atomic_load_n(&status->cmd_seq, __ATOMIC_ACQUIRE);
+            char command[sizeof status->command], label[sizeof status->question];
+            memcpy(command, status->command, sizeof command);
+            command[sizeof command - 1] = 0;
+            float at = status->cmd_x;
+            snprintf(label, sizeof label, "Command: %s", command);
+            /* Greedy and grammar-constrained: the answer is always this JSON, nothing else. */
+            llama_sampler *steer = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(steer, llama_sampler_init_grammar(vocab, STEER_GRAMMAR, "root"));
+            llama_sampler_chain_add(steer, llama_sampler_init_greedy());
+            std::string answer = generate(steer_prompt(command), steer, label, 60, false);
+            llama_sampler_free(steer);
+            float x;
+            if (status && steer_target(answer, at, &x)) {
+                status->target = x;  /* the plant checks and clamps it */
+                __atomic_store_n(&status->target_seq, status->target_seq + 1, __ATOMIC_RELEASE);
+            }
+            continue;
+        }
+        /* shortcut: ChatML is Qwen's chat format; another model family needs its own template. */
+        generate(std::string("<|im_start|>user\n") + QUESTIONS[q] + "<|im_end|>\n<|im_start|>assistant\n",
+                 chat, QUESTIONS[q], 200, true);
+        q = (q + 1) % (sizeof QUESTIONS / sizeof *QUESTIONS);
     }
 }

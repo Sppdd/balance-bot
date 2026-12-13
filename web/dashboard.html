@@ -46,6 +46,16 @@
           display: flex; flex-direction: column-reverse; white-space: pre-wrap; }
   #ai-tps { font-size: 22px; font-weight: 600; }
   .legend { font-size: 11px; color: var(--dim); margin-top: 4px; }
+  #cmd { margin-top: 14px; }
+  #cmd label { font-size: 12px; color: var(--dim); display: block; margin-bottom: 6px; }
+  #cmd .row { display: flex; gap: 8px; }
+  #cmd input { flex: 1; font: inherit; color: var(--text); background: #12161c; border: 1px solid #323a47;
+               border-radius: 8px; padding: 9px 10px; }
+  #cmd input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #cmd .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  #cmd .chips button { font-size: 12px; padding: 5px 9px; }
+  #cmd :disabled { opacity: .45; cursor: not-allowed; }
+  #scene { cursor: crosshair; }
   @media (max-width: 900px) { main, .charts { grid-template-columns: 1fr; } .charts { grid-column: auto; } }
 </style>
 </head>
@@ -60,6 +70,15 @@
     <h2>The robot</h2>
     <canvas id="scene" height="300" aria-label="Robot on the floor"></canvas>
     <div id="story" role="status"></div>
+    <form id="cmd">
+      <label for="cmd-t">Tell the robot where to go: the language model turns it into a target, the neural network drives there</label>
+      <div class="row"><input id="cmd-t" maxlength="150" autocomplete="off" placeholder="go to the window"><button>Send</button></div>
+      <div class="chips">
+        <button type="button">go to the dock</button><button type="button">roll over to the window</button>
+        <button type="button">move a little to the right</button><button type="button">come back to the middle</button>
+      </div>
+      <div class="legend" id="cmd-n"></div>
+    </form>
   </section>
 
   <section class="panel">
@@ -115,6 +134,15 @@ const push = (a, v) => { a.push(v); if (a.length > HIST) a.shift(); };
 
 async function send(a) { try { state = await (await fetch('/cmd?a=' + a)).json(); render(); } catch {} }
 document.querySelectorAll('button[data-a]').forEach(b => b.onclick = () => send(b.dataset.a));
+let lastCmd = null;  // the model's last steering decision, kept on screen after it moves on
+function say(t) { if (t.trim()) send('say&t=' + encodeURIComponent(t.trim())); }
+$('cmd').onsubmit = e => { e.preventDefault(); say($('cmd-t').value); };
+document.querySelectorAll('#cmd .chips button').forEach(b => b.onclick = () => say(b.textContent));
+// A click on the floor sets the target directly, no language model needed.
+$('scene').onclick = e => {
+  const c = $('scene'), w = c.clientWidth, x = (e.offsetX - w / 2) / ((w - 40) / 4.8);
+  send('goto&x=' + x.toFixed(2));
+};
 $('b-law').onclick = () => send(state && state.law ? 'law_sf' : 'law_nn');
 $('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
 $('b-prio').onclick = () => send(state && state.prio === 40 ? 'prio_low' : 'prio_high');
@@ -142,7 +170,9 @@ async function pollAI() {
         const [tps, tokens] = txt.slice(0, nl).split(' ');
         $('ai-tps').textContent = (+tps).toFixed(0) + ' tokens/s';
         $('ai-n').textContent = `· ${(+tokens).toLocaleString()} generated · priority 9`;
-        $('ai-q').textContent = 'Q: ' + txt.slice(nl + 1, nl2);
+        const q = txt.slice(nl + 1, nl2);
+        $('ai-q').textContent = q.startsWith('Command: ') ? q : 'Q: ' + q;
+        if (q.startsWith('Command: ')) lastCmd = { q: q.slice(9), a: txt.slice(nl2 + 1) };
         $('ai-t').textContent = txt.slice(nl2 + 1);
       }
     } catch {}
@@ -171,8 +201,17 @@ function drawScene() {
   g.strokeStyle = '#323a47'; g.lineWidth = 2;
   g.beginPath(); g.moveTo(20, floor); g.lineTo(w - 20, floor); g.stroke();
   g.fillStyle = '#323a47'; g.fillRect(16, floor - 30, 4, 30); g.fillRect(w - 20, floor - 30, 4, 30);
-  g.fillStyle = '#5a6372'; g.font = '11px sans-serif'; g.fillText('0', cx(0) - 3, floor + 16);
+  g.fillStyle = '#5a6372'; g.font = '11px sans-serif'; g.textAlign = 'center';
+  g.fillText('centre', cx(0), floor + 16); g.fillText('dock', cx(-1.5), floor + 16); g.fillText('window', cx(1.5), floor + 16);
+  g.fillRect(cx(-1.5) - 1, floor - 6, 2, 6); g.fillRect(cx(1.5) - 1, floor - 6, 2, 6); g.textAlign = 'start';
   if (!s) return;
+  if (s.target !== undefined) {  // where the robot is heading
+    const tx = cx(s.target);
+    g.strokeStyle = g.fillStyle = '#3ecf8e'; g.lineWidth = 1.5; g.setLineDash([4, 4]);
+    g.beginPath(); g.moveTo(tx, 30); g.lineTo(tx, floor); g.stroke(); g.setLineDash([]);
+    g.beginPath(); g.moveTo(tx, 30); g.lineTo(tx - 7, 18); g.lineTo(tx + 7, 18); g.fill();
+    g.font = '11px sans-serif'; g.textAlign = 'center'; g.fillText('target ' + s.target.toFixed(1) + ' m', tx, 12); g.textAlign = 'start';
+  }
   const x = cx(Math.max(-2.4, Math.min(2.4, s.x))), r = 22;
   const th = s.fallen ? Math.sign(s.th || 1) * Math.PI / 2 * 0.92 : s.th, len = 0.7 * scale * 0.9;
   // body
@@ -240,6 +279,12 @@ function render() {
   $('inf').textContent = s.inf_max < 0 ? '–' : s.inf_max.toFixed(s.inf_max < 10 ? 2 : 1) + ' µs';
   $('inf').className = 'v ' + (s.inf_max >= 0 && s.inf_max < 100 ? 'ok' : '');
   $('inf-n').textContent = s.inf_avg < 0 ? 'no command this window' : `avg ${s.inf_avg.toFixed(2)} µs · budget 1000 µs`;
+  const llmOn = s.load && s.llm;
+  $('cmd').querySelectorAll('input, button').forEach(el => el.disabled = !llmOn);
+  $('cmd-n').textContent = llmOn
+    ? (lastCmd ? `“${lastCmd.q}” → ${lastCmd.a} → target ${s.target.toFixed(1)} m. ` : '') +
+      'Any target is checked and clamped to the track by the plant: the model never drives the motor.'
+    : 'Start the AI load to talk to the robot, or click the floor to set a target.';
   $('b-law').textContent = nn ? 'Switch to hand-designed control' : 'Switch to the neural network';
   $('b-load').textContent = s.load ? 'Stop AI load' : 'Start AI load';
   $('b-load').classList.toggle('on', !!s.load);
