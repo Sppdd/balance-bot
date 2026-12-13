@@ -56,26 +56,30 @@
   #cmd .chips button { font-size: 12px; padding: 5px 9px; }
   #cmd :disabled { opacity: .45; cursor: not-allowed; }
   #scene { cursor: crosshair; }
+  .shoves { display: flex; gap: 8px; align-items: center; }
+  .shoves span { font-size: 13px; color: var(--dim); margin-right: 2px; }
+  .shoves button { flex: 1; font-size: 16px; }
   @media (max-width: 900px) { main, .charts { grid-template-columns: 1fr; } .charts { grid-column: auto; } }
 </style>
 </head>
 <body>
 <header>
   <h1>Balance Bot</h1>
-  <span class="sub">a balancing robot whose control loop runs on QNX 8.0</span>
+  <span class="sub">a ball-balancing robot driven by on-device AI, kept on time by QNX 8.0</span>
   <span id="link" class="down">connecting</span>
 </header>
 <main>
   <section class="panel">
     <h2>The robot</h2>
-    <canvas id="scene" height="300" aria-label="Robot on the floor"></canvas>
+    <canvas id="scene" height="430" aria-label="The ball-balancing robot on the floor, in 3D"></canvas>
     <div id="story" role="status"></div>
     <form id="cmd">
-      <label for="cmd-t">Tell the robot where to go: the language model turns it into a target, the neural network drives there</label>
-      <div class="row"><input id="cmd-t" maxlength="150" autocomplete="off" placeholder="go to the window"><button>Send</button></div>
+      <label for="cmd-t">Tell the robot where to go: the language model turns it into a target, the neural network drives there. Or click the floor.</label>
+      <div class="row"><input id="cmd-t" maxlength="150" autocomplete="off" placeholder="go to the door"><button>Send</button></div>
       <div class="chips">
         <button type="button">go to the dock</button><button type="button">roll over to the window</button>
-        <button type="button">move a little to the right</button><button type="button">come back to the middle</button>
+        <button type="button">park by the table</button><button type="button">move a little forward</button>
+        <button type="button">come back to the middle</button>
       </div>
       <div class="legend" id="cmd-n"></div>
     </form>
@@ -94,8 +98,9 @@
       <div class="tile"><div class="k">Upright for</div><div class="v" id="up">–</div><div class="n" id="up-n"></div></div>
     </div>
     <div class="controls">
-      <button data-a="shove_left">⟵ Shove</button>
-      <button data-a="shove_right">Shove ⟶</button>
+      <div class="wide shoves"><span>Shove</span>
+        <button data-a="shove_left" aria-label="Shove left">←</button><button data-a="shove_fwd" aria-label="Shove forward">↑</button>
+        <button data-a="shove_back" aria-label="Shove back">↓</button><button data-a="shove_right" aria-label="Shove right">→</button></div>
       <button id="b-law" class="wide">Switch to hand-designed control</button>
       <button id="b-load" class="wide">Start AI load</button>
       <button id="b-prio" class="wide">Demote controller to priority 8</button>
@@ -107,8 +112,8 @@
 
   <div class="charts">
     <section class="panel">
-      <h2>Tilt</h2>
-      <canvas id="tilt" height="160" aria-label="Tilt over the last 15 seconds"></canvas>
+      <h2>Lean, any direction (degrees)</h2>
+      <canvas id="tilt" height="160" aria-label="How far the robot leans, over the last 15 seconds"></canvas>
       <div class="legend">degrees from upright, last 15 s · falls past ±40°</div>
     </section>
     <section class="panel">
@@ -139,9 +144,10 @@ function say(t) { if (t.trim()) send('say&t=' + encodeURIComponent(t.trim())); }
 $('cmd').onsubmit = e => { e.preventDefault(); say($('cmd-t').value); };
 document.querySelectorAll('#cmd .chips button').forEach(b => b.onclick = () => say(b.textContent));
 // A click on the floor sets the target directly, no language model needed.
+const BOT_FLOOR = 2.4;
 $('scene').onclick = e => {
-  const c = $('scene'), w = c.clientWidth, x = (e.offsetX - w / 2) / ((w - 40) / 4.8);
-  send('goto&x=' + x.toFixed(2));
+  const [x, y] = unproj(e.offsetX, e.offsetY);
+  if (Math.abs(x) <= BOT_FLOOR && Math.abs(y) <= BOT_FLOOR) send(`goto&x=${x.toFixed(2)}&y=${y.toFixed(2)}`);
 };
 $('b-law').onclick = () => send(state && state.law ? 'law_sf' : 'law_nn');
 $('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
@@ -152,7 +158,7 @@ async function poll() {
   try {
     state = await (await fetch('/state', { cache: 'no-store' })).json();
     $('link').className = 'live'; $('link').textContent = 'live from QNX';
-    if (state.t !== lastT) { push(tiltHist, state.fallen ? null : state.th * 180 / Math.PI); lastT = state.t; }
+    if (state.t !== lastT) { push(tiltHist, state.fallen ? null : Math.hypot(state.th, state.thy) * 180 / Math.PI); lastT = state.t; }
     if (state.w !== lastWin) { push(latHist, state.wavg < 0 ? null : state.wlat); push(missHist, state.wmiss); lastWin = state.w; }
     render();
   } catch { $('link').className = 'down'; $('link').textContent = 'no connection to the target'; }
@@ -194,50 +200,188 @@ function fit(c) {
   const g = c.getContext('2d'); g.setTransform(r, 0, 0, r, 0, 0); return [g, w, h];
 }
 
-function drawScene() {
-  const [g, w, h] = fit($('scene')), s = state;
-  g.clearRect(0, 0, w, h);
-  const floor = h - 40, scale = (w - 40) / 4.8, cx = x => w / 2 + x * scale;
-  g.strokeStyle = '#323a47'; g.lineWidth = 2;
-  g.beginPath(); g.moveTo(20, floor); g.lineTo(w - 20, floor); g.stroke();
-  g.fillStyle = '#323a47'; g.fillRect(16, floor - 30, 4, 30); g.fillRect(w - 20, floor - 30, 4, 30);
-  g.fillStyle = '#5a6372'; g.font = '11px sans-serif'; g.textAlign = 'center';
-  g.fillText('centre', cx(0), floor + 16); g.fillText('dock', cx(-1.5), floor + 16); g.fillText('window', cx(1.5), floor + 16);
-  g.fillRect(cx(-1.5) - 1, floor - 6, 2, 6); g.fillRect(cx(1.5) - 1, floor - 6, 2, 6); g.textAlign = 'start';
-  if (!s) return;
-  if (s.target !== undefined) {  // where the robot is heading
-    const tx = cx(s.target);
-    g.strokeStyle = g.fillStyle = '#3ecf8e'; g.lineWidth = 1.5; g.setLineDash([4, 4]);
-    g.beginPath(); g.moveTo(tx, 30); g.lineTo(tx, floor); g.stroke(); g.setLineDash([]);
-    g.beginPath(); g.moveTo(tx, 30); g.lineTo(tx - 7, 18); g.lineTo(tx + 7, 18); g.fill();
-    g.font = '11px sans-serif'; g.textAlign = 'center'; g.fillText('target ' + s.target.toFixed(1) + ' m', tx, 12); g.textAlign = 'start';
-  }
-  const x = cx(Math.max(-2.4, Math.min(2.4, s.x))), r = 22;
-  const th = s.fallen ? Math.sign(s.th || 1) * Math.PI / 2 * 0.92 : s.th, len = 0.7 * scale * 0.9;
-  // body
-  g.save(); g.translate(x, floor - r); g.rotate(th);
-  g.fillStyle = s.fallen ? '#7a2c33' : '#5aa9ff';
-  g.beginPath(); g.roundRect(-14, -len, 28, len, 8); g.fill();
-  g.fillStyle = '#0f1216'; g.beginPath(); g.arc(0, -len + 22, 7, 0, 7); g.fill();   // "eye"
-  g.fillStyle = s.fallen ? '#f04f5a' : '#e6e9ee'; g.beginPath(); g.arc(0, -len + 22, 3, 0, 7); g.fill();
-  g.restore();
-  // wheel
-  g.fillStyle = '#222833'; g.strokeStyle = '#8b93a1'; g.lineWidth = 3;
-  g.beginPath(); g.arc(x, floor - r, r, 0, 7); g.fill(); g.stroke();
-  // motor force arrow
-  if (!s.fallen && Math.abs(s.force) > 0.3) {
-    const len2 = s.force / 25 * 70;
-    g.strokeStyle = g.fillStyle = '#f5a524'; g.lineWidth = 3;
-    g.beginPath(); g.moveTo(x, floor + 12); g.lineTo(x + len2, floor + 12); g.stroke();
-    g.beginPath(); g.moveTo(x + len2, floor + 12); g.lineTo(x + len2 - Math.sign(len2) * 7, floor + 7);
-    g.lineTo(x + len2 - Math.sign(len2) * 7, floor + 17); g.fill();
-  }
-  if (s.fallen) {
-    g.fillStyle = '#f04f5a'; g.font = '600 26px sans-serif'; g.textAlign = 'center';
-    g.fillText('FALLEN', w / 2, 60); g.font = '13px sans-serif'; g.fillStyle = '#8b93a1';
-    g.fillText('the plant stands it up again after 2 s', w / 2, 82); g.textAlign = 'start';
-  }
+// ---- 3D view: plain canvas, perspective camera, x right, y forward (away), z up, metres ----
+const CAM = { x: 0, y: -5.2, z: 2.35 }, LOOK = { y: 0.35, z: 0.3 };
+const PITCH = Math.atan2(CAM.z - LOOK.z, LOOK.y - CAM.y), CP = Math.cos(PITCH), SP = Math.sin(PITCH);
+const R_BALL = 0.2, L_BODY = 0.72, W_BODY = 0.21, R_HEAD = 0.13;
+const PLACES = [['dock', -1.5, -1.5], ['door', 1.5, -1.5], ['table', -1.5, 1.5], ['window', 1.5, 1.5], ['centre', 0, 0]];
+let F = 600, CX = 0, CY = 0;
+function proj(x, y, z) {  // world -> [screen x, screen y, depth]
+  const dx = x - CAM.x, dy = y - CAM.y, dz = z - CAM.z;
+  const d = dy * CP - dz * SP, up = dy * SP + dz * CP;
+  return [CX + F * dx / d, CY - F * up / d, d];
 }
+function unproj(sx, sy) {  // screen -> point on the floor
+  const rx = (sx - CX) / F, ru = -(sy - CY) / F;
+  const dx = rx, dy = CP + ru * SP, dz = -SP + ru * CP, t = -CAM.z / dz;
+  return [CAM.x + t * dx, CAM.y + t * dy];
+}
+// Markings on the ball: points on a unit sphere, turned by the rolling as the ball moves.
+const DOTS = Array.from({ length: 14 }, (_, i) => {
+  const z = 1 - 2 * (i + 0.5) / 14, r = Math.sqrt(1 - z * z), a = i * 2.39996;
+  return [r * Math.cos(a), r * Math.sin(a), z];
+});
+let ROT = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+function roll(dx, dy) {  // rotate ROT about (-dy, dx, 0) by distance / radius
+  const d = Math.hypot(dx, dy); if (d < 1e-6) return;
+  const ax = -dy / d, ay = dx / d, a = d / R_BALL, c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+  const M = [t * ax * ax + c, t * ax * ay, s * ay, t * ax * ay, t * ay * ay + c, -s * ax, -s * ay, s * ax, c];
+  const N = new Array(9);
+  for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) N[i * 3 + j] = M[i * 3] * ROT[j] + M[i * 3 + 1] * ROT[3 + j] + M[i * 3 + 2] * ROT[6 + j];
+  ROT = N;
+}
+const view = { x: 0, y: 0, thx: 0, thy: 0, fx: 0, fy: 0, fall: 0 }, trail = [];
+let lastFrame = 0;
+function shadowOf(x, y, z) { return [x + z * 0.32, y + z * 0.22]; }  // light from above, back left
+
+function drawScene(now) {
+  const [g, w, h] = fit($('scene')), s = state;
+  F = Math.min(w * 0.85, h * 1.75); CX = w / 2; CY = h * 0.3;
+  g.clearRect(0, 0, w, h);
+  // floor: tiles, edge, places
+  const E = BOT_FLOOR, P = (x, y) => proj(x, y, 0);
+  const corners = [P(-E, -E), P(E, -E), P(E, E), P(-E, E)];
+  g.beginPath(); corners.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath();
+  const grd = g.createLinearGradient(0, corners[2][1], 0, corners[0][1]);
+  grd.addColorStop(0, '#161b22'); grd.addColorStop(1, '#212833'); g.fillStyle = grd; g.fill();
+  g.strokeStyle = '#2b3340'; g.lineWidth = 1;
+  for (let v = -E; v <= E + 1e-6; v += 0.6) {
+    let [a, b] = [P(v, -E), P(v, E)]; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+    [a, b] = [P(-E, v), P(E, v)]; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+  }
+  g.strokeStyle = '#46505f'; g.lineWidth = 2;
+  g.beginPath(); corners.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.stroke();
+  const ring = (x, y, r, fill, stroke, lw) => {
+    g.beginPath();
+    for (let i = 0; i <= 28; i++) { const a = i / 28 * 6.2832, [px, py] = P(x + r * Math.cos(a), y + r * Math.sin(a)); i ? g.lineTo(px, py) : g.moveTo(px, py); }
+    if (fill) { g.fillStyle = fill; g.fill(); } if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw || 1.5; g.stroke(); }
+  };
+  g.font = '11px sans-serif'; g.textAlign = 'center';
+  for (const [name, x, y] of PLACES) {
+    ring(x, y, 0.28, 'rgba(90,169,255,0.06)', '#3a4556');
+    const [px, py] = P(x, y - 0.42); g.fillStyle = '#6b7484'; g.fillText(name, px, py + 4);
+  }
+  if (!s) { g.textAlign = 'start'; return; }
+
+  // smooth toward the latest state (it arrives at 20 Hz; this runs every frame)
+  const dt = Math.min(0.1, (now - lastFrame) / 1000 || 0.016); lastFrame = now;
+  const k = 1 - Math.exp(-dt * 14), px0 = view.x, py0 = view.y;
+  const jump = Math.hypot(s.x - view.x, s.y - view.y) > 0.6;  // stood up again: no glide across the floor
+  for (const [vk, sk] of [['x', 'x'], ['y', 'y'], ['thx', 'th'], ['thy', 'thy'], ['fx', 'force'], ['fy', 'fy']])
+    view[vk] = jump ? s[sk] : view[vk] + (s[sk] - view[vk]) * k;
+  view.fall += ((s.fallen ? 1 : 0) - view.fall) * Math.min(1, dt * 6);
+  if (!jump) roll(view.x - px0, view.y - py0); else trail.length = 0;
+  if (!trail.length || Math.hypot(view.x - trail.at(-1)[0], view.y - trail.at(-1)[1]) > 0.03) { trail.push([view.x, view.y]); if (trail.length > 160) trail.shift(); }
+
+  // trail
+  g.lineWidth = 2;
+  for (let i = 1; i < trail.length; i++) {
+    const a = P(...trail[i - 1]), b = P(...trail[i]);
+    g.strokeStyle = `rgba(90,169,255,${0.35 * i / trail.length})`; g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
+  }
+  // target
+  if (s.target !== undefined) {
+    const pulse = 0.22 + 0.04 * Math.sin(now / 250);
+    ring(s.target, s.ty, pulse, 'rgba(62,207,142,0.12)', '#3ecf8e', 2);
+    const [lx, ly] = P(s.target, s.ty + 0.36);
+    g.fillStyle = '#3ecf8e'; g.fillText(`target ${s.target.toFixed(1)}, ${s.ty.toFixed(1)} m`, lx, ly);
+  }
+
+  // body direction: the measured lean, or lying on the floor once fallen
+  let ax = Math.sin(view.thx), ay = Math.sin(view.thy);
+  if (view.fall > 0.01) {
+    const n = Math.hypot(view.thx, view.thy) || 1, lean = 0.7 + (1.45 - 0.7) * view.fall;
+    ax = Math.sin(lean) * view.thx / n; ay = Math.sin(lean) * view.thy / n;
+  }
+  const az = Math.sqrt(Math.max(0.02, 1 - ax * ax - ay * ay));
+  const bx = view.x, by = view.y, bz = R_BALL;                       // ball centre
+  const base = [bx + ax * R_BALL, by + ay * R_BALL, bz + az * R_BALL];
+  const top = [base[0] + ax * L_BODY, base[1] + ay * L_BODY, base[2] + az * L_BODY];
+
+  // shadows
+  const sb = shadowOf(bx, by, bz);
+  ring(sb[0], sb[1], R_BALL * 1.05, 'rgba(0,0,0,0.38)');
+  const s1 = P(...shadowOf(...base)), s2 = P(...shadowOf(...top)), sd = proj(...shadowOf(...base), 0)[2];
+  g.strokeStyle = 'rgba(0,0,0,0.32)'; g.lineCap = 'round'; g.lineWidth = F * W_BODY / sd;
+  g.beginPath(); g.moveTo(s1[0], s1[1]); g.lineTo(s2[0], s2[1]); g.stroke();
+
+  // motor force on the floor
+  const fm = Math.hypot(view.fx, view.fy);
+  if (!s.fallen && fm > 0.4) {
+    const ex = bx + view.fx / 25 * 0.9, ey = by + view.fy / 25 * 0.9, [ox, oy] = P(bx, by), [qx, qy] = P(ex, ey);
+    g.strokeStyle = g.fillStyle = '#f5a524'; g.lineWidth = 3; g.beginPath(); g.moveTo(ox, oy); g.lineTo(qx, qy); g.stroke();
+    const an = Math.atan2(qy - oy, qx - ox); g.beginPath(); g.moveTo(qx, qy);
+    g.lineTo(qx - 9 * Math.cos(an - 0.45), qy - 9 * Math.sin(an - 0.45)); g.lineTo(qx - 9 * Math.cos(an + 0.45), qy - 9 * Math.sin(an + 0.45)); g.fill();
+  }
+
+  // omni-wheels: three, 120 degrees apart, pressing on the upper half of the ball
+  const [cx, cy, cd] = proj(bx, by, bz), rb = F * R_BALL / cd;
+  const toCam = [CAM.x - bx, CAM.y - by, CAM.z - bz], tn = Math.hypot(...toCam);
+  const hub = [bx + ax * R_BALL * 1.15, by + ay * R_BALL * 1.15, bz + az * R_BALL * 1.15];
+  const wheels = [0, 2.094, 4.189].map(a => {
+    const d = [0.85 * Math.cos(a + 0.5) + ax * 0.6, 0.85 * Math.sin(a + 0.5) + ay * 0.6, 0.55];
+    const n = Math.hypot(...d), u = d.map(v => v / n);
+    return { p: [bx + u[0] * R_BALL * 1.08, by + u[1] * R_BALL * 1.08, bz + u[2] * R_BALL * 1.08], front: (u[0] * toCam[0] + u[1] * toCam[1] + u[2] * toCam[2]) / tn };
+  });
+  const drawWheel = wl => {
+    const [wx, wy, wd] = proj(...wl.p), r = F * 0.085 / wd, [hx, hy] = proj(...hub);
+    g.strokeStyle = '#3a4250'; g.lineWidth = Math.max(2, r * 0.35);  // strut from the drive housing
+    g.beginPath(); g.moveTo(hx, hy); g.lineTo(wx, wy); g.stroke();
+    g.fillStyle = '#1c2129'; g.strokeStyle = '#9aa3b2'; g.lineWidth = 2;
+    g.beginPath(); g.ellipse(wx, wy, r, r * 0.7, 0, 0, 6.2832); g.fill(); g.stroke();
+    g.fillStyle = '#5b6472'; g.beginPath(); g.arc(wx, wy, r * 0.3, 0, 6.2832); g.fill();
+  };
+  wheels.filter(wl => wl.front < 0.25).forEach(drawWheel);
+
+  // ball, lit from above left, with its markings
+  const bg = g.createRadialGradient(cx - rb * 0.4, cy - rb * 0.45, rb * 0.1, cx, cy, rb);
+  bg.addColorStop(0, '#f1f3f6'); bg.addColorStop(0.55, '#b9c0ca'); bg.addColorStop(1, '#5b6370');
+  g.fillStyle = bg; g.beginPath(); g.arc(cx, cy, rb, 0, 6.2832); g.fill();
+  for (const p of DOTS) {
+    const q = [ROT[0] * p[0] + ROT[1] * p[1] + ROT[2] * p[2], ROT[3] * p[0] + ROT[4] * p[1] + ROT[5] * p[2], ROT[6] * p[0] + ROT[7] * p[1] + ROT[8] * p[2]];
+    const facing = (q[0] * toCam[0] + q[1] * toCam[1] + q[2] * toCam[2]) / tn;
+    if (facing < 0.15) continue;
+    const [qx, qy] = proj(bx + q[0] * R_BALL, by + q[1] * R_BALL, bz + q[2] * R_BALL);
+    g.fillStyle = `rgba(70,78,92,${0.12 + 0.3 * facing})`;
+    g.beginPath(); g.ellipse(qx, qy, rb * 0.2 * Math.sqrt(facing), rb * 0.2, 0, 0, 6.2832); g.fill();
+  }
+  wheels.filter(wl => wl.front >= 0.25).forEach(drawWheel);
+
+  // body: a lit cylinder from the ball to the head
+  const [x1, y1, d1] = proj(...base), [x2, y2, d2] = proj(...top);
+  const w1 = F * W_BODY / d1 / 2, w2 = F * W_BODY / d2 / 2;
+  const an = Math.atan2(y2 - y1, x2 - x1), nx = -Math.sin(an), ny = Math.cos(an);
+  const bodyGrad = g.createLinearGradient(x1 + nx * w1, y1 + ny * w1, x1 - nx * w1, y1 - ny * w1);
+  const red = s.fallen;
+  bodyGrad.addColorStop(0, red ? '#5c2229' : '#2f6fb8'); bodyGrad.addColorStop(0.45, red ? '#b8414c' : '#7fc0ff'); bodyGrad.addColorStop(1, red ? '#3d171c' : '#1f4a7d');
+  g.fillStyle = bodyGrad; g.beginPath();
+  g.moveTo(x1 + nx * w1, y1 + ny * w1); g.lineTo(x2 + nx * w2, y2 + ny * w2); g.lineTo(x2 - nx * w2, y2 - ny * w2); g.lineTo(x1 - nx * w1, y1 - ny * w1); g.closePath(); g.fill();
+  // a lighter band around the middle of the body
+  const m1 = proj(base[0] + ax * 0.42, base[1] + ay * 0.42, base[2] + az * 0.42), m2 = proj(base[0] + ax * 0.47, base[1] + ay * 0.47, base[2] + az * 0.47);
+  const mw = F * W_BODY * 1.04 / m1[2] / 2;
+  g.fillStyle = red ? '#d8737c' : '#cfe6ff'; g.beginPath();
+  g.moveTo(m1[0] + nx * mw, m1[1] + ny * mw); g.lineTo(m2[0] + nx * mw, m2[1] + ny * mw); g.lineTo(m2[0] - nx * mw, m2[1] - ny * mw); g.lineTo(m1[0] - nx * mw, m1[1] - ny * mw); g.closePath(); g.fill();
+  // drive housing at the bottom of the body
+  const hb = [base[0] + ax * 0.12, base[1] + ay * 0.12, base[2] + az * 0.12], [hx, hy, hd] = proj(...hb), hw = F * W_BODY * 1.25 / hd / 2;
+  g.fillStyle = '#262c36'; g.beginPath();
+  g.moveTo(x1 + nx * hw, y1 + ny * hw); g.lineTo(hx + nx * hw, hy + ny * hw); g.lineTo(hx - nx * hw, hy - ny * hw); g.lineTo(x1 - nx * hw, y1 - ny * hw); g.closePath(); g.fill();
+  // head and status light
+  const rh = F * R_HEAD / d2, hg = g.createRadialGradient(x2 - rh * 0.35, y2 - rh * 0.4, rh * 0.1, x2, y2, rh);
+  hg.addColorStop(0, '#e9edf2'); hg.addColorStop(1, '#6b7482'); g.fillStyle = hg;
+  g.beginPath(); g.arc(x2, y2, rh, 0, 6.2832); g.fill();
+  const led = red ? '#f04f5a' : s.law === 1 ? '#3ecf8e' : '#5aa9ff';
+  g.shadowColor = led; g.shadowBlur = 12; g.fillStyle = led;
+  g.beginPath(); g.arc(x2, y2 + rh * 0.15, rh * 0.32, 0, 6.2832); g.fill(); g.shadowBlur = 0;
+
+  if (s.fallen) {
+    g.fillStyle = '#f04f5a'; g.font = '600 26px sans-serif';
+    g.fillText('FALLEN', w / 2, 40); g.font = '13px sans-serif'; g.fillStyle = '#8b93a1';
+    g.fillText('the plant stands it up again after 2 s', w / 2, 62);
+  }
+  g.textAlign = 'start';
+}
+function frame(now) { drawScene(now); requestAnimationFrame(frame); }
+requestAnimationFrame(frame);
 
 function drawChart(id, series, opts) {
   const [g, w, h] = fit($(id)), pad = 30;
@@ -282,8 +426,8 @@ function render() {
   const llmOn = s.load && s.llm;
   $('cmd').querySelectorAll('input, button').forEach(el => el.disabled = !llmOn);
   $('cmd-n').textContent = llmOn
-    ? (lastCmd ? `“${lastCmd.q}” → ${lastCmd.a} → target ${s.target.toFixed(1)} m. ` : '') +
-      'Any target is checked and clamped to the track by the plant: the model never drives the motor.'
+    ? (lastCmd ? `“${lastCmd.q}” → ${lastCmd.a} → target (${s.target.toFixed(1)}, ${s.ty.toFixed(1)}) m. ` : '') +
+      'Any target is checked and clamped to the floor by the plant: the model never drives the motor.'
     : 'Start the AI load to talk to the robot, or click the floor to set a target.';
   $('b-law').textContent = nn ? 'Switch to hand-designed control' : 'Switch to the neural network';
   $('b-load').textContent = s.load ? 'Stop AI load' : 'Start AI load';
@@ -307,8 +451,7 @@ function render() {
     ? 'The controller runs at priority 8. Nothing busy outranks it yet, so it still balances. Start the AI load to see what a wrong priority costs.'
     : 'The plant publishes a tilt sample on /dev/imu every millisecond; the controller reads it, computes the motor force and sends it back by QNX message passing.';
 
-  drawScene();
-  drawChart('tilt', tiltHist, { min: -45, max: 45, ticks: [-40, -20, 0, 20, 40], color: '#5aa9ff' });
+  drawChart('tilt', tiltHist, { min: 0, max: 45, ticks: [0, 10, 20, 30, 40], color: '#5aa9ff' });
   drawChart('timing', latHist, { min: 0, max: 300, ticks: [0, 100, 200, 300], color: '#3ecf8e', bars: missHist });
 }
 

@@ -23,7 +23,8 @@
 /* read(/dev/imu) returns one of these, blocking until the next physics step. */
 typedef struct {
     uint64_t seq;            /* physics step number */
-    double x, xd, th, thd;   /* position m, speed m/s, tilt rad, tilt rate rad/s */
+    struct { double x, xd, th, thd; } axis[2];  /* per axis (x right, y forward): position m,
+                                                    speed m/s, tilt rad, tilt rate rad/s */
 } imu_sample;
 
 #define MOTOR_CMD (_IO_MAX + 1)  /* a private message type, above the resource manager range */
@@ -33,7 +34,7 @@ typedef struct {
     uint16_t zero;
     uint32_t compute_ns;  /* how long the controller took to compute the force */
     uint64_t seq;    /* the sample this command answers */
-    double force;    /* N */
+    double force[2]; /* N, per axis: the ball drive pushes in x and in y */
 } motor_cmd;
 
 typedef struct {
@@ -42,7 +43,7 @@ typedef struct {
     int32_t chid;      /* where to send the next command: 0 = PLANT_NAME (priority inheritance),
                           else the plant's _NTO_CHF_FIXED_PRIORITY channel */
     int32_t law;       /* which balance law to use: LAW_NEURAL or LAW_STATE_FEEDBACK */
-    double target;     /* m: where the robot should be, already clamped to +-BOT_TARGET_MAX */
+    double target[2];  /* m: where the robot should be, each axis clamped to +-BOT_TARGET_MAX */
 } motor_reply;
 
 #define LAW_STATE_FEEDBACK 0  /* hand-designed full state feedback, physics.h bot_control() */
@@ -60,13 +61,13 @@ typedef struct {
     /* Plant -> llmload: a command typed in the dashboard. The plant writes command and cmd_x,
      * then bumps cmd_seq (release); llmload reads cmd_seq (acquire), then the rest. */
     uint32_t cmd_seq;
-    float cmd_x;             /* m: where the robot was when the command was sent */
+    float cmd_xy[2];         /* m: where the robot was when the command was sent */
     char command[192];
 
     /* llmload -> plant: where the model wants the robot. target first, then target_seq. The
      * plant checks and clamps it: the model never drives the motor. */
     uint32_t target_seq;
-    float target;
+    float target[2];
 } ai_status;
 
 #endif

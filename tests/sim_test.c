@@ -104,6 +104,11 @@ int main(void) {
     assert(fell > 0 && fell < 4000);
     printf("no controller: fell after %d ms\n", fell);
 
+    /* Two axes: each leaning 0.5 rad is under the 0.7 rad limit, but together it is 0.71 rad. */
+    bot_state lean[2] = { { .th = 0.5 }, { .th = 0.5 } };
+    assert(!bot_fallen(&lean[0]) && bot_fallen2(lean));
+    printf("leaning 0.5 rad on both axes counts as fallen (0.71 rad in total)\n");
+
     ctrl = bot_control; suite("state feedback (hand-designed)");
     ctrl = bot_policy;  suite("neural policy (trained)");
     return 0;

@@ -46,13 +46,13 @@ extern char **environ;
 
 /* Everything below is shared between threads and guarded by mtx (priority-inheriting). */
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
-static bot_state body;
+static bot_state body[2];             /* axis 0: x (right), axis 1: y (forward); see physics.h */
 static uint32_t seed = 12345;
-static double force, pending_shove, cps;
+static double force[2], pending_shove[2], cps;
 static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
 static int fallen, want_prio = PRIO_CTRL_HIGH;
 static int law = LAW_NEURAL;          /* the balance law the dashboard chose */
-static double target;                 /* m: where the robot should go (dashboard or language model) */
+static double target[2];              /* m: where the robot should go (dashboard or language model) */
 static ai_status *ai;                 /* shared with llmload: its status, commands and targets */
 static uint32_t ai_target_seen;
 static double win_inf_max, win_inf_sum; /* the controller's compute time, this window (µs) */
@@ -73,40 +73,51 @@ static unsigned win_n, win_miss;
 static struct { uint64_t id; double lat_max, lat_avg; unsigned miss; } last_win;
 
 static void stand_up_locked(void) {
-    body = (bot_state){ .th = 0.02 * bot_noise(&seed) };
+    body[0] = (bot_state){ .th = 0.02 * bot_noise(&seed) };
+    body[1] = (bot_state){ .th = 0.02 * bot_noise(&seed) };
     fallen = 0;
     upright_since = seq;
 }
 
 /* The trust boundary for targets: from the dashboard or from the language model alike. */
-static void set_target_locked(double x) {
-    if (isfinite(x)) target = x > BOT_TARGET_MAX ? BOT_TARGET_MAX : x < -BOT_TARGET_MAX ? -BOT_TARGET_MAX : x;
+static void set_target_locked(double x, double y) {
+    if (!isfinite(x) || !isfinite(y)) return;
+    target[0] = x > BOT_TARGET_MAX ? BOT_TARGET_MAX : x < -BOT_TARGET_MAX ? -BOT_TARGET_MAX : x;
+    target[1] = y > BOT_TARGET_MAX ? BOT_TARGET_MAX : y < -BOT_TARGET_MAX ? -BOT_TARGET_MAX : y;
 }
 
 /* One physics step: called by the physics thread on every timer pulse, with mtx held. */
 static void step_locked(void) {
     if (ai) {  /* a new target from llmload: one atomic load per step, no system call */
         uint32_t ts = __atomic_load_n(&ai->target_seq, __ATOMIC_ACQUIRE);
-        if (ts != ai_target_seen) { ai_target_seen = ts; set_target_locked(ai->target); }
+        if (ts != ai_target_seen) { ai_target_seen = ts; set_target_locked(ai->target[0], ai->target[1]); }
     }
     /* The command answering the previous sample had to arrive before this step. */
     if (seq) {
         if (last_cmd_seq == seq) on_time++;
         else { missed++; win_miss++; }
     }
-    if (seq - last_cmd_seq > WATCHDOG_STEPS) force = 0;
+    if (seq - last_cmd_seq > WATCHDOG_STEPS) force[0] = force[1] = 0;
 
     if (fallen) {
         if (seq - fallen_since >= RESET_STEPS) stand_up_locked();
     } else {
-        body.thd += NOISE * bot_noise(&seed) + pending_shove;
-        pending_shove = 0;
-        bot_step(&body, force, BOT_DT);
-        if (bot_fallen(&body)) { fallen = 1; fallen_since = seq; falls++; }
+        for (int a = 0; a < 2; a++) {
+            body[a].thd += NOISE * bot_noise(&seed) + pending_shove[a];
+            pending_shove[a] = 0;
+            bot_step(&body[a], force[a], BOT_DT);
+        }
+        if (bot_fallen2(body)) { fallen = 1; fallen_since = seq; falls++; }
     }
 
     seq++;
-    imu_sample s = { seq, body.x, body.xd, body.th + SENSOR_NOISE * bot_noise(&seed), body.thd };
+    imu_sample s = { .seq = seq };
+    for (int a = 0; a < 2; a++) {
+        s.axis[a].x = body[a].x;
+        s.axis[a].xd = body[a].xd;
+        s.axis[a].th = body[a].th + SENSOR_NOISE * bot_noise(&seed);
+        s.axis[a].thd = body[a].thd;
+    }
     published_at = ClockCycles();
     for (int i = 0; i < nreaders; i++)  /* unblock every waiting read() with the new sample */
         MsgReply(readers[i], sizeof s, &s, sizeof s);
@@ -166,7 +177,8 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
     motor_reply reply = { .pid = getpid() };
     pthread_mutex_lock(&mtx);
     if (cmd->seq == seq && last_cmd_seq != seq) {  /* on time: answers the latest sample */
-        force = bot_clamp(cmd->force);  /* a late command was computed from stale data: drop it */
+        force[0] = bot_clamp(cmd->force[0]);  /* a late command was computed from stale data: drop it */
+        force[1] = bot_clamp(cmd->force[1]);
         double us = (double)(now - published_at) / cps * 1e6;
         if (us > win_lat_max) win_lat_max = us;
         win_lat_sum += us;
@@ -182,7 +194,8 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
     }
     reply.priority = want_prio;
     reply.law = law;
-    reply.target = target;
+    reply.target[0] = target[0];
+    reply.target[1] = target[1];
     reply.chid = inherit ? 0 : fixed_chid;
     pthread_mutex_unlock(&mtx);
     MsgReply(rcvid, EOK, &reply, sizeof reply);
@@ -289,16 +302,17 @@ static void send_state(int fd) {
     char js[1024];
     pthread_mutex_lock(&mtx);
     int n = snprintf(js, sizeof js,
-        "{\"t\":%.3f,\"x\":%.4f,\"th\":%.4f,\"force\":%.2f,\"fallen\":%d,\"prio\":%d,"
+        "{\"t\":%.3f,\"x\":%.4f,\"y\":%.4f,\"th\":%.4f,\"thy\":%.4f,\"force\":%.2f,\"fy\":%.2f,"
+        "\"fallen\":%d,\"prio\":%d,"
         "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
         "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
         "\"upright\":%.1f,\"inherit\":%d,\"llm\":%d,\"law\":%d,\"inf_max\":%.2f,\"inf_avg\":%.2f,"
-        "\"target\":%.2f}",
-        seq * BOT_DT, body.x, body.th, force, fallen, want_prio,
+        "\"target\":%.2f,\"ty\":%.2f}",
+        seq * BOT_DT, body[0].x, body[1].x, body[0].th, body[1].th, force[0], force[1], fallen, want_prio,
         (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
         (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
         (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
-        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg, target);
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg, target[0], target[1]);
     pthread_mutex_unlock(&mtx);
     respond(fd, "200 OK", "application/json", js, (size_t)n);
 }
@@ -339,8 +353,10 @@ static void command(const char *q) {
         return;
     }
     pthread_mutex_lock(&mtx);
-    if (!strcmp(q, "a=shove_left")) pending_shove -= SHOVE;
-    else if (!strcmp(q, "a=shove_right")) pending_shove += SHOVE;
+    if (!strcmp(q, "a=shove_left")) pending_shove[0] -= SHOVE;
+    else if (!strcmp(q, "a=shove_right")) pending_shove[0] += SHOVE;
+    else if (!strcmp(q, "a=shove_fwd")) pending_shove[1] += SHOVE;
+    else if (!strcmp(q, "a=shove_back")) pending_shove[1] -= SHOVE;
     else if (!strcmp(q, "a=prio_high") || !strcmp(q, "a=prio_low")) {
         want_prio = q[7] == 'h' ? PRIO_CTRL_HIGH : PRIO_CTRL_LOW;
         /* Set it from here: a starved controller never runs to read the new priority itself. */
@@ -359,7 +375,11 @@ static void command(const char *q) {
     else if (!strcmp(q, "a=reset")) stand_up_locked();
     else if (!strcmp(q, "a=law_nn")) law = LAW_NEURAL;
     else if (!strcmp(q, "a=law_sf")) law = LAW_STATE_FEEDBACK;
-    else if (!strncmp(q, "a=goto&x=", 9)) set_target_locked(strtod(q + 9, NULL));
+    else if (!strncmp(q, "a=goto&x=", 9)) {  /* a=goto&x=<m>&y=<m> */
+        char *end;
+        double x = strtod(q + 9, &end);
+        set_target_locked(x, !strncmp(end, "&y=", 3) ? strtod(end + 3, NULL) : target[1]);
+    }
     else if (!strncmp(q, "a=say&t=", 8) && ai && load_pid && load_llm) {
         /* URL-decode the command for llmload, keeping printable ASCII only: it goes into a prompt. */
         char *o = ai->command, *end = ai->command + sizeof ai->command - 1;
@@ -374,7 +394,8 @@ static void command(const char *q) {
             if (c >= 32 && c < 127) *o++ = (char)c;
         }
         *o = 0;
-        ai->cmd_x = (float)body.x;
+        ai->cmd_xy[0] = (float)body[0].x;
+        ai->cmd_xy[1] = (float)body[1].x;
         __atomic_store_n(&ai->cmd_seq, ai->cmd_seq + 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&mtx);

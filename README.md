@@ -1,12 +1,13 @@
 # Balance Bot
 
-**A self-balancing robot kept upright by a neural network on QNX 8.0, and a live dashboard that
-lets you talk to it and try to knock it over.** Type "go to the window" and an on-device
-language model turns it into a target while the network drives there. Shove it, run a real language model on every CPU beside it, kill its
-controller, give it the wrong priority, or turn off priority inheritance in the service it
-depends on, and watch what holds and what doesn't.
+**A ball-balancing robot kept upright by a neural network on QNX 8.0, and a live 3D dashboard
+that lets you talk to it and try to knock it over.** Type "go to the window" and an on-device
+language model turns it into a target while the network rolls the robot there. Shove it from
+any side, run the language model on every CPU beside it, kill its controller, give it the wrong
+priority, or turn off priority inheritance in the service it depends on, and watch what holds
+and what doesn't.
 
-![The controller runs at priority 40, above the AI job, yet the robot has fallen: priority inheritance is off and its motor service is stuck at priority 5](docs/dashboard-inheritance-off.jpg)
+![The 3D dashboard: the robot rolls toward the window after the command "roll over to the window"; the language model's decision is shown under the command box; it runs at 183 tokens/s on 8 CPUs at priority 9 while the neural network balances the robot in 1-4 µs per decision at priority 40](docs/dashboard.jpg)
 
 ## Why
 
@@ -44,8 +45,9 @@ controller for comparison. The results below hold for both.
 | Turn off priority inheritance (motor service on a fixed-priority channel at 5), no load | Still balances; no missed deadlines |
 | Same, then start the model. The controller stays at priority 40 | Every deadline missed: every motor command waits behind the AI job, and the robot falls |
 | Turn priority inheritance back on, model still running | The robot recovers; worst response under 12 µs |
-| Type a command ("go to the dock") | The model picks a target in about 0.9 s; the network drives there and stops within 4 cm |
-| Kill the controller or stand the robot up away from the centre | The new controller anchors to where the robot is, then heads for the target; no fall |
+| Shove from each of the four sides, model running | Rights itself every time; no missed deadlines |
+| Type a command ("go to the dock") | The model picks a target in about 0.9 s; the network rolls the robot there, diagonally if need be, and stops within 4 cm |
+| Kill the controller with the robot at the window, or stand it up away from its target | The new controller anchors to where the robot is, then heads for the target; no fall |
 
 The model keeps generating text through all of this: the controller takes the CPU for a few
 microseconds every millisecond, and the model gets the rest. Responses are faster with the model
@@ -72,11 +74,14 @@ microseconds to wake, while a busy one is already awake.
             (aiload, a synthetic busy loop, if no model is installed)
 ```
 
-1. A 1 kHz timer pulse wakes the plant's physics thread, which steps a nonlinear inverted-pendulum
-   model of the robot (`src/physics.h`) and publishes a noisy tilt sample.
+1. A 1 kHz timer pulse wakes the plant's physics thread, which steps the robot: it balances on a
+   ball, so it can lean and roll in any direction. As in the usual design of ball-balancing
+   robots (the decoupled planar model), each horizontal axis is a nonlinear inverted-pendulum
+   (`src/physics.h`). It publishes a noisy sample of both axes.
 2. The controller is blocked in `read("/dev/imu")`. The plant's resource manager holds every read
    and replies to it with the next sample, exactly like a data-ready IMU driver.
-3. The controller computes the motor force with the neural network (or the hand-designed law),
+3. The controller computes the ball drive's force on each axis with the neural network (or the
+   hand-designed law),
    times it with `ClockCycles()`, and sends both with `MsgSend` on the plant's `name_attach`
    channel. A command must answer the latest sample before the next step, or it counts as a missed
    deadline and is dropped: it was computed from stale data. Three missed steps in a row and the
@@ -189,21 +194,24 @@ make policy
 
 On 1000 random episodes it never saw, with shoves up to 2.5 rad/s, neither controller lets the
 robot fall. The network holds it about 18% straighter (RMS tilt 0.054 rad against 0.066 rad) for
-about 30% more motor effort, and both drive to targets across the track and stop within 4 cm.
+about 30% more motor effort, and both drive to targets across the floor and stop within 4 cm.
+The robot uses it once per axis: two inferences per millisecond.
 
 ### Talking to the robot
 
 With the AI load running, the box under the robot takes a command in plain English. The two
 AIs split the work the way robots that use language models do:
 
-- **The language model decides where to go, about once a second, at priority 9.** It turns the
-  command into an intent, never a motor force. A grammar (GBNF) forces its reply into
-  `{"place": "dock" | "window" | "centre" | "left end" | "right end" | "here", "move": <metres>,
-  "say": "..."}`, and llmload works out the position. A 0.5B model names a place or a relative
-  move reliably but gets arithmetic like "half a metre right of 0.5" wrong, so it never does any.
-  It got 14 of 16 test commands right, including 4 phrasings that appear nowhere in its prompt;
-  the misses sent the robot to the wrong spot, never off the track.
-- **The plant checks the target** (a finite number, clamped to ±1.8 m) before anything uses it.
+- **The language model decides where to go, about once a second, at priority 9.** The floor is
+  a room with a place in each corner (dock, door, table, window) and the centre. The model turns
+  the command into an intent, never a motor force. A grammar (GBNF) forces its reply into
+  `{"place": "dock" | "door" | "table" | "window" | "centre" | "here", "right": <metres>,
+  "forward": <metres>, "say": "..."}`, and llmload works out the position. A 0.5B model names a
+  place reliably but gets arithmetic like "half a metre right of 0.5" wrong, so it never does
+  any. It got 14 of 17 test commands right, every place among them; the misses were relative
+  moves along the wrong axis and one place it didn't pick. A miss sends the robot to the wrong
+  spot, never off the floor.
+- **The plant checks the target** (finite numbers, each clamped to ±1.8 m) before anything uses it.
   The language model never drives the motor.
 - **The neural network drives there, every millisecond, at priority 40.** The controller moves
   a reference toward the target at 0.4 m/s and balances about it, so the network sees errors no
@@ -227,7 +235,7 @@ unseen random episodes, and drives to +1.5 m, −1.5 m and back.
 
 | Button | What it does on the target |
 |---|---|
-| ⟵ Shove / Shove ⟶ | Adds 1.5 rad/s of tilt rate, a hard push |
+| Shove ← ↑ ↓ → | Adds 1.5 rad/s of lean rate in that direction, a hard push |
 | Start / Stop AI load | Spawns or kills `llmload` (a language model on every CPU at priority 9), or `aiload` without a model |
 | Demote / Restore controller | `SchedSet` to priority 8 (below the AI job) or 40 (above it) |
 | Turn off / on priority inheritance | Sends motor commands to the fixed-priority channel (thread stays at 5) or back to the inheriting one |

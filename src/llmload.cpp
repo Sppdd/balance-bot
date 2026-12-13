@@ -33,31 +33,35 @@ static const char *QUESTIONS[] = {
 /* Steering: the model turns a typed command into an intent, and this code turns the intent
  * into a position. A small model names a place or a relative move reliably, but gets
  * arithmetic like "half a metre right of 0.5" wrong, so it never does any: a grammar (GBNF)
- * forces its reply into {"place": "<one of PLACES>", "move": <signed metres>, "say": "..."}. */
-static const struct { const char *name; float x; } PLACES[] = {
-    { "dock", -1.5f }, { "window", 1.5f }, { "centre", 0.0f },
-    { "left end", -1.8f }, { "right end", 1.8f },
+ * forces its reply into {"place": "<a PLACE or here>", "right": <m>, "forward": <m>, "say": "..."}.
+ * The floor is a room with a place in each corner; x is right, y is forward. */
+static const struct { const char *name; float x, y; } PLACES[] = {
+    { "dock", -1.5f, -1.5f }, { "door", 1.5f, -1.5f }, { "table", -1.5f, 1.5f },
+    { "window", 1.5f, 1.5f }, { "centre", 0.0f, 0.0f },
 };
 static const char *STEER_GRAMMAR =
-    "root ::= \"{\\\"place\\\": \\\"\" place \"\\\", \\\"move\\\": \" num \", \\\"say\\\": \\\"\" text \"\\\"}\"\n"
-    "place ::= \"here\" | \"dock\" | \"window\" | \"centre\" | \"left end\" | \"right end\"\n"
+    "root ::= \"{\\\"place\\\": \\\"\" place \"\\\", \\\"right\\\": \" num \", \\\"forward\\\": \" num "
+    "\", \\\"say\\\": \\\"\" text \"\\\"}\"\n"
+    "place ::= \"here\" | \"dock\" | \"door\" | \"table\" | \"window\" | \"centre\"\n"
     "num ::= \"-\"? [0-3] \".\" [0-9]\n"
     "text ::= [^\"\\\\\\n]+\n";
 
 static std::string steer_prompt(const char *command) {
     static const char *sys =
-        "You steer a self-balancing robot along a straight track. Places on the track: the dock "
-        "(left), the window (right), the centre, the left end, the right end. Turn the operator's "
-        "command into JSON. place is where to go, or \"here\" for a move from where the robot is. "
-        "move is metres to move after that: positive is right, negative is left, 0.0 for none; "
-        "\"a little\" is 0.3. say is one short sentence for the operator.";
+        "You steer a ball-balancing robot around a room. Places in the room: the dock (back "
+        "left), the door (back right), the table (front left), the window (front right), the "
+        "centre. Turn the operator's command into JSON. place is where to go, or \"here\" for a "
+        "move from where the robot is. right is metres to move right after that (negative is "
+        "left), forward is metres to move forward (negative is back); 0.0 for none. \"a little\" "
+        "is 0.3. say is one short sentence for the operator.";
     static const char *shots[][2] = {
-        { "go to the window", "{\"place\": \"window\", \"move\": 0.0, \"say\": \"Rolling to the window.\"}" },
-        { "move half a metre to the left", "{\"place\": \"here\", \"move\": -0.5, \"say\": \"Moving half a metre left.\"}" },
-        { "come back to the middle", "{\"place\": \"centre\", \"move\": 0.0, \"say\": \"Returning to the centre.\"}" },
-        { "nudge a little to the right", "{\"place\": \"here\", \"move\": 0.3, \"say\": \"Nudging right.\"}" },
-        { "park at the dock", "{\"place\": \"dock\", \"move\": 0.0, \"say\": \"Parking at the dock.\"}" },
-        { "drive two metres right", "{\"place\": \"here\", \"move\": 2.0, \"say\": \"Driving two metres right.\"}" },
+        { "go to the window", "{\"place\": \"window\", \"right\": 0.0, \"forward\": 0.0, \"say\": \"Rolling to the window.\"}" },
+        { "move half a metre to the left", "{\"place\": \"here\", \"right\": -0.5, \"forward\": 0.0, \"say\": \"Moving half a metre left.\"}" },
+        { "come back to the middle", "{\"place\": \"centre\", \"right\": 0.0, \"forward\": 0.0, \"say\": \"Returning to the centre.\"}" },
+        { "nudge a little forward", "{\"place\": \"here\", \"right\": 0.0, \"forward\": 0.3, \"say\": \"Nudging forward.\"}" },
+        { "park at the dock", "{\"place\": \"dock\", \"right\": 0.0, \"forward\": 0.0, \"say\": \"Parking at the dock.\"}" },
+        { "drive two metres right", "{\"place\": \"here\", \"right\": 2.0, \"forward\": 0.0, \"say\": \"Driving two metres right.\"}" },
+        { "back up one metre", "{\"place\": \"here\", \"right\": 0.0, \"forward\": -1.0, \"say\": \"Backing up one metre.\"}" },
     };
     std::string p = std::string("<|im_start|>system\n") + sys + "<|im_end|>\n";
     for (auto &s : shots)
@@ -66,14 +70,17 @@ static std::string steer_prompt(const char *command) {
 }
 
 /* The position an intent means, from where the robot is now. Returns false if it means none. */
-static bool steer_target(const std::string &answer, float at, float *x) {
+static bool steer_target(const std::string &answer, const float at[2], float xy[2]) {
     char place[16];
-    float move;
-    if (sscanf(answer.c_str(), "{\"place\": \"%15[^\"]\", \"move\": %f", place, &move) != 2) return false;
-    float base = at;
+    float right, forward;
+    if (sscanf(answer.c_str(), "{\"place\": \"%15[^\"]\", \"right\": %f, \"forward\": %f",
+               place, &right, &forward) != 3) return false;
+    xy[0] = at[0];
+    xy[1] = at[1];
     for (auto &p : PLACES)
-        if (!strcmp(place, p.name)) base = p.x;
-    *x = base + move;
+        if (!strcmp(place, p.name)) { xy[0] = p.x; xy[1] = p.y; }
+    xy[0] += right;
+    xy[1] += forward;
     return true;
 }
 
@@ -185,7 +192,7 @@ int main(int argc, char **argv) {
             char command[sizeof status->command], label[sizeof status->question];
             memcpy(command, status->command, sizeof command);
             command[sizeof command - 1] = 0;
-            float at = status->cmd_x;
+            float at[2] = { status->cmd_xy[0], status->cmd_xy[1] };
             snprintf(label, sizeof label, "Command: %s", command);
             /* Greedy and grammar-constrained: the answer is always this JSON, nothing else. */
             llama_sampler *steer = llama_sampler_chain_init(llama_sampler_chain_default_params());
@@ -193,9 +200,10 @@ int main(int argc, char **argv) {
             llama_sampler_chain_add(steer, llama_sampler_init_greedy());
             std::string answer = generate(steer_prompt(command), steer, label, 60, false);
             llama_sampler_free(steer);
-            float x;
-            if (status && steer_target(answer, at, &x)) {
-                status->target = x;  /* the plant checks and clamps it */
+            float xy[2];
+            if (status && steer_target(answer, at, xy)) {
+                status->target[0] = xy[0];  /* the plant checks and clamps it */
+                status->target[1] = xy[1];
                 __atomic_store_n(&status->target_seq, status->target_seq + 1, __ATOMIC_RELEASE);
             }
             continue;

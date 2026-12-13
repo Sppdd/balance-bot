@@ -1,5 +1,10 @@
 /* The robot's body and its balance law. Plain C so the same code runs in the QNX plant
- * and in the host test (tests/sim_test.c). */
+ * and in the host test (tests/sim_test.c).
+ *
+ * The robot balances on a ball, so it can lean and roll in any direction on a square floor.
+ * As in the usual design of ball-balancing robots (the decoupled planar model), each horizontal
+ * axis is an independent inverted pendulum on a rolling base: axis 0 is x (right), axis 1 is y
+ * (forward). Everything below works on one axis; the plant and the controller run it twice. */
 #ifndef PHYSICS_H
 #define PHYSICS_H
 
@@ -43,6 +48,11 @@ static inline void bot_step(bot_state *s, double force, double dt) {
 
 static inline int bot_fallen(const bot_state *s) {
     return fabs(s->th) > BOT_FALL_RAD || fabs(s->x) > BOT_TRACK_M;
+}
+
+/* Both axes: off the floor, or leaning past the limit in any direction. */
+static inline int bot_fallen2(const bot_state b[2]) {
+    return bot_fallen(&b[0]) || bot_fallen(&b[1]) || hypot(b[0].th, b[1].th) > BOT_FALL_RAD;
 }
 
 /* The target position the robot may be sent to: the floor ends at BOT_TRACK_M. */

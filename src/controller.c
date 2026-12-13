@@ -29,23 +29,26 @@ int main(void) {
     if (fd == -1 || coid == -1) { perror("controller: cannot reach the plant"); return 1; }
     int chid = 0, fixed_coid = -1, send_coid = coid;  /* chid 0: the named channel */
     int law = LAW_NEURAL;
-    double ref = 0, target = 0;  /* the moving reference and the target it heads for */
+    double ref[2] = {0}, target[2] = {0};  /* per axis: the moving reference and its target */
     int have_ref = 0;
     double ns_per_cycle = 1e9 / (double)SYSPAGE_ENTRY(qtime)->cycles_per_sec;
 
     for (;;) {
         imu_sample s;
         if (read(fd, &s, sizeof s) != (ssize_t)sizeof s) { perror("controller: read " IMU_PATH); return 1; }
-        /* Anchor the reference to the robot when it starts, or when they are far apart (the
-         * robot was stood up again, or this controller was restarted): the laws are trained
-         * for errors of well under a metre, not a jump to a target across the track. */
-        if (!have_ref || fabs(s.x - ref) > 0.5) { ref = s.x; if (!have_ref) target = s.x; have_ref = 1; }
-        double v = bot_ref_step(&ref, target);
-        bot_state est = { s.x - ref, s.xd - v, s.th, s.thd };
+        motor_cmd cmd = { .type = MOTOR_CMD, .seq = s.seq };
         uint64_t t0 = ClockCycles();
-        double force = law == LAW_NEURAL ? bot_policy(&est) : bot_control(&est);
-        uint32_t ns = (uint32_t)((double)(ClockCycles() - t0) * ns_per_cycle);
-        motor_cmd cmd = { .type = MOTOR_CMD, .compute_ns = ns, .seq = s.seq, .force = force };
+        for (int a = 0; a < 2; a++) {  /* the same law on each axis (see physics.h) */
+            /* Anchor the reference to the robot when it starts, or when they are far apart (the
+             * robot was stood up again, or this controller was restarted): the laws are trained
+             * for errors of well under a metre, not a jump to a target across the floor. */
+            if (!have_ref || fabs(s.axis[a].x - ref[a]) > 0.5) { ref[a] = s.axis[a].x; if (!have_ref) target[a] = s.axis[a].x; }
+            double v = bot_ref_step(&ref[a], target[a]);
+            bot_state est = { s.axis[a].x - ref[a], s.axis[a].xd - v, s.axis[a].th, s.axis[a].thd };
+            cmd.force[a] = law == LAW_NEURAL ? bot_policy(&est) : bot_control(&est);
+        }
+        have_ref = 1;
+        cmd.compute_ns = (uint32_t)((double)(ClockCycles() - t0) * ns_per_cycle);
         motor_reply reply;
         if (MsgSend(send_coid, &cmd, sizeof cmd, &reply, sizeof reply) == -1) { perror("controller: MsgSend"); return 1; }
         if (reply.priority != prio && reply.priority > 0) {
@@ -53,7 +56,8 @@ int main(void) {
             pthread_setschedprio(pthread_self(), prio);
         }
         law = reply.law;
-        target = reply.target;
+        target[0] = reply.target[0];
+        target[1] = reply.target[1];
         if (reply.chid != chid) {  /* the plant moved the motor service to another channel */
             if (reply.chid && fixed_coid == -1)
                 fixed_coid = ConnectAttach(0, reply.pid, reply.chid, _NTO_SIDE_CHANNEL, 0);
