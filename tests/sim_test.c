@@ -81,6 +81,56 @@ static double follow(double *err) {
     return worst;
 }
 
+/* The safety monitor in front of a network, as the controller runs it. Shoves of up to max_shove
+ * rad/s at random times over `ms` steps. Returns the step it fell at, or -1; reports trips and
+ * whether the network was switched off. */
+static double inverted(const bot_state *s) { return -bot_policy(s); }
+static double broken(const bot_state *s) { (void)s; return NAN; }
+static int guarded(controller net, int ms, double max_shove, uint32_t seed, int counted, safety_monitor *m) {
+    bot_state s = {0};
+    long run = 0;
+    *m = (safety_monitor)SAFETY_INIT;
+    for (int t = 0; t < ms; t++) {
+        double f = net(&s), backup = bot_control(&s);
+        int opp = safety_opposing(&run, f, backup);
+        if (safety_step(m, fabs(s.th + SAFE_AHEAD * s.thd), fabs(s.th), fabs(s.thd), isfinite(f), counted && opp))
+            f = backup;
+        if (t % 2500 == 2000) s.thd += max_shove * bot_noise(&seed);
+        s.thd += NOISE * bot_noise(&seed);
+        bot_step(&s, f, BOT_DT);
+        if (bot_fallen(&s)) return t;
+    }
+    return -1;
+}
+
+static void safety_suite(void) {
+    safety_monitor m;
+    printf("safety monitor\n");
+    unsigned trips = 0;
+    for (uint32_t e = 0; e < 200; e++) {  /* a healthy network, dashboard shoves: never trips */
+        assert(guarded(bot_policy, 20000, 1.5, 4242 + e, 1, &m) == -1);
+        trips += m.trips;
+    }
+    assert(trips == 0);
+    printf("  healthy network, 200 runs of 20 s with 1.5 rad/s shoves: 0 trips\n");
+    unsigned blamed = 0; trips = 0;
+    for (uint32_t e = 0; e < 200; e++) {  /* hard shoves: the backup may take over, never blaming it */
+        assert(guarded(bot_policy, 20000, 3.0, 4242 + e, 1, &m) == -1 && !m.disabled);
+        trips += m.trips; blamed += m.blamed;
+    }
+    assert(blamed == 0);
+    printf("  healthy network, 3.0 rad/s shoves: 0/200 fell, backup took over %u times, never blamed it\n", trips);
+    for (uint32_t e = 0; e < 200; e++) {  /* an inverted network: caught, then switched off */
+        assert(guarded(inverted, 20000, 1.5, 4242 + e, 1, &m) == -1);
+        assert(m.disabled && m.trips == SAFE_TRIPS);
+    }
+    printf("  inverted network (a bad update): 0/200 fell, switched off after %d trips every time\n", SAFE_TRIPS);
+    assert(guarded(broken, 20000, 1.5, 1, 1, &m) == -1 && m.trips == 1 && m.disabled);
+    printf("  network that outputs NaN: switched off on the first sample, no fall\n");
+    assert(guarded(inverted, 20000, 1.5, 1, 0, &m) == -1 && !m.disabled && m.blamed == 0);
+    printf("  trips after missed deadlines do not count against the network\n");
+}
+
 static void suite(const char *name) {
     double tilt;
     printf("%s\n", name);
@@ -111,5 +161,6 @@ int main(void) {
 
     ctrl = bot_control; suite("state feedback (hand-designed)");
     ctrl = bot_policy;  suite("neural policy (trained)");
+    safety_suite();
     return 0;
 }

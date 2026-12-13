@@ -26,6 +26,7 @@
   #story { margin-top: 10px; padding: 10px 12px; border-radius: 8px; background: #11161c;
            border-left: 3px solid var(--ok); }
   #story.bad { border-left-color: var(--bad); }
+  #story.warn { border-left-color: var(--warn); }
   .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .tile { background: #11161c; border-radius: 8px; padding: 10px; }
   .tile .k { font-size: 11px; color: var(--dim); }
@@ -106,6 +107,7 @@
         <button data-a="shove_left" aria-label="Shove left">←</button><button data-a="shove_fwd" aria-label="Shove forward">↑</button>
         <button data-a="shove_back" aria-label="Shove back">↓</button><button data-a="shove_right" aria-label="Shove right">→</button></div>
       <button id="b-law" class="wide">Switch to hand-designed control</button>
+      <button id="b-fault" class="wide">Load a faulty network</button>
       <button id="b-load" class="wide">Start AI load</button>
       <button id="b-prio" class="wide">Demote controller to priority 8</button>
       <button id="b-inherit" class="wide">Turn off priority inheritance</button>
@@ -156,6 +158,7 @@ $('scene').onclick = e => {
   if (Math.abs(x) <= BOT_FLOOR && Math.abs(y) <= BOT_FLOOR) send(`goto&x=${x.toFixed(2)}&y=${y.toFixed(2)}`);
 };
 $('b-law').onclick = () => send(state && state.law ? 'law_sf' : 'law_nn');
+$('b-fault').onclick = () => send(state && state.law === 2 ? 'law_nn' : 'law_bad');
 $('b-load').onclick = () => send(state && state.load ? 'load_off' : 'load_on');
 $('b-prio').onclick = () => send(state && state.prio === 40 ? 'prio_low' : 'prio_high');
 $('b-inherit').onclick = () => send(state && state.inherit ? 'inherit_off' : 'inherit_on');
@@ -406,7 +409,7 @@ function drawScene(now) {
   const rh = F * R_HEAD / d2, hg = g.createRadialGradient(x2 - rh * 0.35, y2 - rh * 0.4, rh * 0.1, x2, y2, rh);
   hg.addColorStop(0, '#e9edf2'); hg.addColorStop(1, '#6b7482'); g.fillStyle = hg;
   g.beginPath(); g.arc(x2, y2, rh, 0, 6.2832); g.fill();
-  const led = red ? '#f04f5a' : s.law === 1 ? '#3ecf8e' : '#5aa9ff';
+  const led = red ? '#f04f5a' : s.safe || s.nn_off ? '#f5a524' : s.law ? '#3ecf8e' : '#5aa9ff';
   g.shadowColor = led; g.shadowBlur = 12; g.fillStyle = led;
   g.beginPath(); g.arc(x2, y2 + rh * 0.15, rh * 0.32, 0, 6.2832); g.fill(); g.shadowBlur = 0;
 
@@ -454,9 +457,13 @@ function render() {
   $('rst-n').textContent = s.restart_ms >= 0 ? `last back in ${s.restart_ms.toFixed(1)} ms` : (s.ctrl ? `pid ${s.ctrl}` : 'starting');
   $('up').textContent = s.fallen ? '—' : s.upright.toFixed(1) + ' s'; $('up').className = 'v ' + (s.fallen ? 'bad' : 'ok');
   $('up-n').textContent = `${s.falls} fall${s.falls === 1 ? '' : 's'} so far`;
-  const nn = s.law === 1;
-  $('law').textContent = nn ? 'Neural net' : 'Equations'; $('law').className = 'v ' + (nn ? 'ok' : '');
-  $('law-n').textContent = nn ? '369 weights, trained by reinforcement learning' : 'hand-designed state feedback';
+  const nn = s.law !== 0, trips = s.trips ? ` · safety monitor took over ${s.trips}×` : '';
+  const [lawV, lawC, lawN] = s.nn_off ? ['Backup law', 'warn', 'the safety monitor switched the network off']
+    : s.safe ? ['Backup law', 'warn', 'the safety monitor took over from the network' + trips]
+    : s.law === 2 ? ['Faulty net', 'bad', 'output inverted, like a bad model update' + trips]
+    : nn ? ['Neural net', 'ok', '369 weights, trained by reinforcement learning' + trips]
+    : ['Equations', '', 'hand-designed state feedback'];
+  $('law').textContent = lawV; $('law').className = 'v ' + lawC; $('law-n').textContent = lawN;
   $('inf').textContent = s.inf_max < 0 ? '–' : s.inf_max.toFixed(s.inf_max < 10 ? 2 : 1) + ' µs';
   $('inf').className = 'v ' + (s.inf_max >= 0 && s.inf_max < 100 ? 'ok' : '');
   $('inf-n').textContent = s.inf_avg < 0 ? 'no command this window' : `avg ${s.inf_avg.toFixed(2)} µs · budget 1000 µs`;
@@ -467,6 +474,8 @@ function render() {
       'Any target is checked and clamped to the floor by the plant: the model never drives the motor.'
     : 'Start the AI load to talk to the robot, or click the floor to set a target.';
   $('b-law').textContent = nn ? 'Switch to hand-designed control' : 'Switch to the neural network';
+  $('b-fault').textContent = s.law === 2 ? 'Load the good network' : 'Load a faulty network';
+  $('b-fault').classList.toggle('on', s.law === 2);
   $('b-load').textContent = s.load ? 'Stop AI load' : 'Start AI load';
   $('b-load').classList.toggle('on', !!s.load);
   $('b-prio').textContent = high ? 'Demote controller to priority 8' : 'Restore controller to priority 40';
@@ -475,11 +484,17 @@ function render() {
   $('b-inherit').classList.toggle('on', !s.inherit);
 
   const starved = s.load && !high, blocked = s.load && high && !s.inherit, story = $('story');
-  story.className = starved || blocked || s.fallen ? 'bad' : '';
+  story.className = starved || blocked || s.fallen ? 'bad' : s.nn_off || s.safe || s.law === 2 ? 'warn' : '';
   story.textContent = blocked
     ? 'The controller runs at priority 40, yet the robot falls. Its motor commands now go to a service on a fixed-priority channel (_NTO_CHF_FIXED_PRIORITY) that stays at 5, below the AI job. A critical task is only as fast as the services it waits on. With priority inheritance, QNX runs the service at its caller\'s priority.'
     : starved
     ? 'The controller (8) now ranks below the AI job (9) that fills every CPU. QNX always runs the highest-priority ready thread, so the balance loop never gets the CPU, the motor watchdog cuts power, and the robot falls.'
+    : s.nn_off
+    ? 'The safety monitor switched the network off: three times in 10 s it pushed against the hand-designed law while the robot was heading past 23°. The hand-designed law took over within the same millisecond each time, and balances the robot now. Switch to the neural network to try it again.'
+    : s.safe
+    ? 'The robot was heading past 23° of lean, so the safety monitor handed control to the hand-designed law within the same millisecond. It hands back after half a second of calm, and switches off a network that keeps causing this.'
+    : s.law === 2
+    ? 'A faulty network is driving: its output is inverted, as after a bad model update. Every millisecond the safety monitor in the controller checks where the lean is heading, and takes over before the robot can fall.'
     : s.load
     ? `Every CPU is busy with ${s.llm ? 'the language model' : 'the AI job'}, yet the ${s.law === 1 ? 'neural network' : 'balance loop'} answers each 1 ms sample within microseconds: at priority 40 it preempts the AI job the instant a sample arrives.`
     : !s.inherit

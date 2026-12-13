@@ -47,6 +47,7 @@ controller for comparison. The results below hold for both.
 | Turn priority inheritance back on, model still running | The robot recovers; worst response under 12 µs |
 | Shove from each of the four sides, model running | Rights itself every time; no missed deadlines |
 | Type a command ("go to the dock") | The model picks a target in about 0.9 s; the network rolls the robot there, diagonally if need be, and stops within 4 cm |
+| Load a faulty network (its output inverted, like a bad model update), model running | The safety monitor hands control to the hand-designed law before the robot can fall, three times in about 2 s, then switches the network off; no fall, no missed deadlines |
 | Kill the controller with the robot at the window, or stand it up away from its target | The new controller anchors to where the robot is, then heads for the target; no fall |
 
 The model keeps generating text through all of this: the controller takes the CPU for a few
@@ -105,6 +106,7 @@ microseconds to wake, while a busy one is already awake.
 | Latency measurement | `ClockCycles()`, `SYSPAGE_ENTRY(qtime)->cycles_per_sec` | [`src/plant.c`](src/plant.c) |
 | Priority inheritance on or off | Default channel (receiver inherits the sender's priority) vs. `ChannelCreate(_NTO_CHF_FIXED_PRIORITY)`; `ConnectAttach(..., _NTO_SIDE_CHANNEL, ...)`; `SchedSet` on one thread to release a stuck command | [`src/plant.c`](src/plant.c) `motor()`, `motor_fixed()`, `command()`; [`src/controller.c`](src/controller.c) |
 | Priorities and restarts | `SCHED_FIFO` threads with explicit priorities, `SchedSet`, `posix_spawn`, `waitpid` | [`src/plant.c`](src/plant.c), [`src/protocol.h`](src/protocol.h) |
+| Safety monitor | Runs inside the 1 ms loop at priority 40; when it switches the network off, the controller says so in its `MsgSend` (`motor_cmd.flags`) and the plant changes the law in its reply | [`src/policy.h`](src/policy.h) `safety_step()`, [`src/controller.c`](src/controller.c), [`src/plant.c`](src/plant.c) `handle_motor_cmd()` |
 | Neural balance policy | Inference timed with `ClockCycles()` / `SYSPAGE_ENTRY(qtime)->cycles_per_sec`; balance law chosen through the `MsgReply` | [`src/controller.c`](src/controller.c), [`src/policy.h`](src/policy.h) |
 | Language commands and targets | The same shared memory both ways: the plant writes the command and bumps a counter with `__atomic_store_n(..., __ATOMIC_RELEASE)`; llmload writes the target back; the physics thread reads it with one `__atomic_load_n` per step and clamps it | [`src/plant.c`](src/plant.c) `step_locked()`, `set_target_locked()`, `command()`; [`src/llmload.cpp`](src/llmload.cpp) `steer_prompt()`, `steer_target()` |
 | Real AI load | `SchedSet(0, 0, SCHED_RR, 9)` before llama.cpp starts, so all its worker threads inherit priority 9; status for the dashboard in POSIX shared memory (`shm_open`, `mmap`) behind a seqlock | [`src/llmload.cpp`](src/llmload.cpp) `main()`, `publish()`; [`src/plant.c`](src/plant.c) `send_ai()` |
@@ -228,6 +230,31 @@ them into plain facts (nearest place, distance to go) and the model only phrases
 cannot invent a position. That keeps every CPU busy with real inference, and the text on screen
 is about the robot.
 
+### Safety monitor
+
+A learned controller can be wrong in ways nobody tested, so the network never has the last word.
+Every millisecond the controller also computes the hand-designed law and runs a safety monitor
+(a simplex architecture, [`src/policy.h`](src/policy.h) `safety_step()`):
+
+- **It predicts the lean 0.1 s ahead** (lean plus 0.1 s of lean rate). Past 0.40 rad (23°), or
+  if the network outputs a number that isn't finite, the hand-designed law drives from that very
+  sample. A plain lean limit was too late: an inverted network has the robot falling at 5 rad/s
+  by the time it leans 0.3 rad, and nothing can catch it then. The prediction catches it at about
+  80 ms, early enough every time.
+- **It hands back** after half a second of calm (under 0.05 rad and 0.5 rad/s).
+- **It decides whose fault a trip was.** A hard shove trips it too, so a trip counts against the
+  network only if the network had been pushing against the hand-designed law (by more than 4 N)
+  for 20 ms, and the controller had every sample for the last second: after missed deadlines the
+  lean is the scheduler's fault. Three trips like that in 10 s, or one non-finite output, switch
+  the network off until the operator turns it back on.
+
+The thresholds come from the host test: a healthy network never trips with dashboard shoves, and
+with very hard ones (3 rad/s every 2.5 s) the backup takes over 567 times in 200 runs without
+once blaming the network. An inverted network is blamed every time, and switched off after three
+trips in all 200 runs; none of them fell. On QNX with the language model on every CPU, a faulty
+network was caught three times and switched off in about 2 s, without a fall or a missed
+deadline. Both laws and the monitor together take 1–4 µs per sample.
+
 ### Host test (no QNX needed)
 
 ```sh
@@ -236,7 +263,8 @@ make test
 
 This checks the physics and both balance laws: the robot balances for 10 s and survives a shove,
 falls in about 1.25 s with no controller, rides out a long controller outage, stays up on 1000
-unseen random episodes, and drives to +1.5 m, −1.5 m and back.
+unseen random episodes, and drives to +1.5 m, −1.5 m and back. It also runs the safety monitor
+against a healthy network, an inverted one and one that outputs NaN.
 
 ## Dashboard controls
 
@@ -249,6 +277,7 @@ unseen random episodes, and drives to +1.5 m, −1.5 m and back.
 | Kill controller | `SIGKILL`; the supervisor restarts it and reports how long that took |
 | Command box and examples | Sends the text to the language model, which sets a target (needs the AI load running) |
 | Click the floor | Sets the target there directly |
+| Load a faulty network / the good network | Runs the network with its output inverted, to watch the safety monitor catch it |
 | Switch to hand-designed control / to the neural network | Tells the controller, in its next motor reply, which balance law to run |
 | Stand up | Resets the robot upright. A fallen robot also stands up again after 2 s |
 
@@ -259,14 +288,14 @@ src/physics.h     robot model and balance law (shared by the plant and the host 
 src/protocol.h    names, priorities and message formats
 src/plant.c       physics, /dev/imu, motor channel, supervisor, dashboard server
 src/controller.c  the balance loop
-src/policy.h      the neural balance policy (shared by the controller, trainer and host test)
+src/policy.h      the neural balance policy and its safety monitor (shared by the controller, trainer and host test)
 src/policy_weights.h  its trained weights (generated by make policy)
 tools/train_policy.c  trains the policy by reinforcement learning on src/physics.h
 src/llmload.cpp   the real AI load: a language model (llama.cpp) on every CPU at priority 9
 src/aiload.c      the synthetic AI load, used when no model is installed
 qnx/aarch64le.cmake  CMake toolchain file for cross-compiling llama.cpp with the SDP
 web/dashboard.html  the dashboard (no external dependencies)
-tests/sim_test.c  host test of the physics and both balance laws
+tests/sim_test.c  host test of the physics, both balance laws and the safety monitor
 run.sh            starts everything on the target
 qmora.json        project file for qMora (optional)
 ```

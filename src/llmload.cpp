@@ -87,7 +87,7 @@ static const char *nearest_place(float x, float y, float *dist) {
 
 /* The robot's state in words, worked out here: the model only phrases it. */
 static std::string status_facts(const ai_status *s) {
-    char buf[320];
+    char buf[400];
     if (s->live_fallen) {
         snprintf(buf, sizeof buf, "I have just fallen over and am standing back up. Fallen %u times so far.",
                  s->live_falls);
@@ -102,8 +102,12 @@ static std::string status_facts(const ai_status *s) {
     if (go < 0.2f) n += snprintf(buf + n, sizeof buf - n, "Holding position. ");
     else n += snprintf(buf + n, sizeof buf - n, "Heading for %s%s, %.1f m to go. ",
                        dt < 0.3f ? "the " : "a spot near the ", to, go);
-    snprintf(buf + n, sizeof buf - n, "Leaning %.1f degrees. Balanced for %.0f s. %u missed deadlines. Fallen %u times.",
-             s->live_lean * 57.2958f, s->live_upright, s->live_missed, s->live_falls);
+    n += snprintf(buf + n, sizeof buf - n, "Leaning %.1f degrees. Balanced for %.0f s. %u missed deadlines. Fallen %u times.",
+                  s->live_lean * 57.2958f, s->live_upright, s->live_missed, s->live_falls);
+    if (s->live_safe & SAFE_FLAG_DISABLED)
+        snprintf(buf + n, sizeof buf - n, " My safety monitor switched off my neural network; the backup controller balances me.");
+    else if (s->live_safe & SAFE_FLAG_ACTIVE)
+        snprintf(buf + n, sizeof buf - n, " My safety monitor just took over from my neural network.");
     return buf;
 }
 

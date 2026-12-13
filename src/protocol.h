@@ -31,7 +31,7 @@ typedef struct {
 
 typedef struct {
     uint16_t type;   /* MOTOR_CMD */
-    uint16_t zero;
+    uint16_t flags;  /* SAFE_* below: what the safety monitor is doing */
     uint32_t compute_ns;  /* how long the controller took to compute the force */
     uint64_t seq;    /* the sample this command answers */
     double force[2]; /* N, per axis: the ball drive pushes in x and in y */
@@ -42,12 +42,17 @@ typedef struct {
     int32_t pid;       /* the plant's process ID, for ConnectAttach() to chid */
     int32_t chid;      /* where to send the next command: 0 = PLANT_NAME (priority inheritance),
                           else the plant's _NTO_CHF_FIXED_PRIORITY channel */
-    int32_t law;       /* which balance law to use: LAW_NEURAL or LAW_STATE_FEEDBACK */
+    int32_t law;       /* which balance law to use: a LAW_* below */
     double target[2];  /* m: where the robot should be, each axis clamped to +-BOT_TARGET_MAX */
 } motor_reply;
 
 #define LAW_STATE_FEEDBACK 0  /* hand-designed full state feedback, physics.h bot_control() */
 #define LAW_NEURAL         1  /* the trained neural network, policy.h bot_policy() */
+#define LAW_NEURAL_FAULTY  2  /* fault injection: the network with its output inverted, as a bad
+                                 model update would be; the safety monitor must catch it */
+
+#define SAFE_FLAG_ACTIVE   1  /* the hand-designed law has taken over from the network */
+#define SAFE_FLAG_DISABLED 2  /* the network tripped the monitor too often: switch it off */
 
 /* llmload's status in shared memory. seq is odd while llmload writes; a reader copies the
  * struct and keeps the copy only if seq was even and unchanged across it (a seqlock). */
@@ -72,7 +77,7 @@ typedef struct {
     /* Plant -> llmload: the robot's state, ten times a second, for the robot to talk about.
      * shortcut: no lock, so a read may mix two snapshots; fine for a spoken status line. */
     float live_xy[2], live_target[2], live_lean, live_upright;  /* m, m, rad, s */
-    uint32_t live_missed, live_falls, live_fallen;
+    uint32_t live_missed, live_falls, live_fallen, live_safe;  /* live_safe: SAFE_FLAG_* */
 } ai_status;
 
 #endif

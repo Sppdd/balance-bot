@@ -52,6 +52,8 @@ static double force[2], pending_shove[2], cps;
 static uint64_t seq, last_cmd_seq, published_at, fallen_since, upright_since;
 static int fallen, want_prio = PRIO_CTRL_HIGH;
 static int law = LAW_NEURAL;          /* the balance law the dashboard chose */
+static int safe_active, nn_off;       /* the controller's safety monitor: took over; switched the network off */
+static unsigned safe_trips;
 static double target[2];              /* m: where the robot should go (dashboard or language model) */
 static ai_status *ai;                 /* shared with llmload: its status, commands and targets */
 static uint32_t ai_target_seen;
@@ -121,6 +123,7 @@ static void step_locked(void) {
         ai->live_missed = (uint32_t)missed;
         ai->live_falls = falls;
         ai->live_fallen = fallen;
+        ai->live_safe = safe_active | nn_off << 1;
     }
     imu_sample s = { .seq = seq };
     for (int a = 0; a < 2; a++) {
@@ -203,6 +206,10 @@ static void handle_motor_cmd(int rcvid, const motor_cmd *cmd, const struct _msg_
             awaiting_restart = 0;
         }
     }
+    int active = cmd->flags & SAFE_FLAG_ACTIVE;
+    if (active && !safe_active) safe_trips++;
+    safe_active = active;
+    if ((cmd->flags & SAFE_FLAG_DISABLED) && law != LAW_STATE_FEEDBACK) { law = LAW_STATE_FEEDBACK; nn_off = 1; }
     reply.priority = want_prio;
     reply.law = law;
     reply.target[0] = target[0];
@@ -318,12 +325,13 @@ static void send_state(int fd) {
         "\"ctrl\":%d,\"load\":%d,\"ncpu\":%d,\"w\":%llu,\"wlat\":%.1f,\"wavg\":%.1f,\"wmiss\":%u,"
         "\"on_time\":%llu,\"missed\":%llu,\"restarts\":%u,\"restart_ms\":%.2f,\"falls\":%u,"
         "\"upright\":%.1f,\"inherit\":%d,\"llm\":%d,\"law\":%d,\"inf_max\":%.2f,\"inf_avg\":%.2f,"
-        "\"target\":%.2f,\"ty\":%.2f}",
+        "\"target\":%.2f,\"ty\":%.2f,\"safe\":%d,\"trips\":%u,\"nn_off\":%d}",
         seq * BOT_DT, body[0].x, body[1].x, body[0].th, body[1].th, force[0], force[1], fallen, want_prio,
         (int)ctrl_pid, load_pid != 0, (int)_syspage_ptr->num_cpu,
         (unsigned long long)last_win.id, last_win.lat_max, last_win.lat_avg, last_win.miss,
         (unsigned long long)on_time, (unsigned long long)missed, restarts, last_restart_ms, falls,
-        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg, target[0], target[1]);
+        fallen ? 0.0 : (seq - upright_since) * BOT_DT, inherit, load_pid && load_llm, law, last_inf_max, last_inf_avg, target[0], target[1],
+        safe_active, safe_trips, nn_off);
     pthread_mutex_unlock(&mtx);
     respond(fd, "200 OK", "application/json", js, (size_t)n);
 }
@@ -384,7 +392,8 @@ static void command(const char *q) {
         if (fixed_tid) SchedSet(0, fixed_tid, SCHED_NOCHANGE, &param);
     }
     else if (!strcmp(q, "a=reset")) stand_up_locked();
-    else if (!strcmp(q, "a=law_nn")) law = LAW_NEURAL;
+    else if (!strcmp(q, "a=law_nn")) { law = LAW_NEURAL; nn_off = 0; }
+    else if (!strcmp(q, "a=law_bad")) { law = LAW_NEURAL_FAULTY; nn_off = 0; }
     else if (!strcmp(q, "a=law_sf")) law = LAW_STATE_FEEDBACK;
     else if (!strncmp(q, "a=goto&x=", 9)) {  /* a=goto&x=<m>&y=<m> */
         char *end;
