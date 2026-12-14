@@ -138,6 +138,10 @@
   </div>
 </main>
 
+<!-- Only the online demo (docs/) has these two: they run the robot in the browser and play QNX recordings.
+     On a QNX target they are not served, and the page talks to the plant. -->
+<script src="sim.js"></script>
+<script src="demo.js"></script>
 <script>
 const $ = id => document.getElementById(id);
 const HIST = 150;                 // 15 s of 100 ms points
@@ -166,7 +170,8 @@ $('b-inherit').onclick = () => send(state && state.inherit ? 'inherit_off' : 'in
 async function poll() {
   try {
     state = await (await fetch('/state', { cache: 'no-store' })).json();
-    $('link').className = 'live'; $('link').textContent = 'live from QNX';
+    $('link').className = 'live';
+    $('link').textContent = state.sim ? 'in your browser' : state.replay ? 'recorded on QNX 8.0' : 'live from QNX';
     if (state.t !== lastT) { push(tiltHist, state.fallen ? null : Math.hypot(state.th, state.thy) * 180 / Math.PI); lastT = state.t; }
     if (state.w !== lastWin) { push(latHist, state.wavg < 0 ? null : state.wlat); push(missHist, state.wmiss); lastWin = state.w; }
     render();
@@ -447,14 +452,14 @@ function render() {
   $('prio').textContent = s.prio; $('prio').className = 'v ' + (high ? 'ok' : 'bad');
   $('prio-n').textContent = (high ? 'above' : 'below') + ' the AI job (9) · motor service ' + (s.inherit ? 'inherits it' : 'fixed at 5');
   $('load').textContent = s.load ? 'ON' : 'off'; $('load').className = 'v ' + (s.load ? 'warn' : '');
-  $('load-n').textContent = s.load ? (s.llm ? `language model on ${s.ncpu} CPUs, priority 9` : `${s.ncpu} CPUs saturated at priority 9`) : `${s.ncpu} CPUs available`;
+  $('load-n').textContent = s.sim ? 'needs QNX: the button plays a recording' : s.load ? (s.llm ? `language model on ${s.ncpu} CPUs, priority 9` : `${s.ncpu} CPUs saturated at priority 9`) : `${s.ncpu} CPUs available`;
   const lat = s.wavg < 0 ? null : s.wlat;
-  $('lat').textContent = lat == null ? 'no reply' : lat.toFixed(lat < 10 ? 1 : 0) + ' µs';
-  $('lat').className = 'v ' + (lat == null ? 'bad' : lat < 200 ? 'ok' : 'warn');
+  $('lat').textContent = s.sim ? 'QNX only' : lat == null ? 'no reply' : lat.toFixed(lat < 10 ? 1 : 0) + ' µs';
+  $('lat').className = 'v ' + (s.sim ? '' : lat == null ? 'bad' : lat < 200 ? 'ok' : 'warn');
   $('miss').textContent = s.missed.toLocaleString(); $('miss').className = 'v ' + (s.wmiss ? 'bad' : 'ok');
   $('miss-n').textContent = `${s.wmiss} in the last 100 ms · ${s.on_time.toLocaleString()} met`;
   $('rst').textContent = s.restarts;
-  $('rst-n').textContent = s.restart_ms >= 0 ? `last back in ${s.restart_ms.toFixed(1)} ms` : (s.ctrl ? `pid ${s.ctrl}` : 'starting');
+  $('rst-n').textContent = s.restart_ms >= 0 ? `last back in ${s.restart_ms.toFixed(1)} ms` : s.sim ? 'kill it: plays a recording' : (s.ctrl ? `pid ${s.ctrl}` : 'starting');
   $('up').textContent = s.fallen ? '—' : s.upright.toFixed(1) + ' s'; $('up').className = 'v ' + (s.fallen ? 'bad' : 'ok');
   $('up-n').textContent = `${s.falls} fall${s.falls === 1 ? '' : 's'} so far`;
   const nn = s.law !== 0, trips = s.trips ? ` · safety monitor took over ${s.trips}×` : '';
@@ -466,7 +471,7 @@ function render() {
   $('law').textContent = lawV; $('law').className = 'v ' + lawC; $('law-n').textContent = lawN;
   $('inf').textContent = s.inf_max < 0 ? '–' : s.inf_max.toFixed(s.inf_max < 10 ? 2 : 1) + ' µs';
   $('inf').className = 'v ' + (s.inf_max >= 0 && s.inf_max < 100 ? 'ok' : '');
-  $('inf-n').textContent = s.inf_avg < 0 ? 'no command this window' : `avg ${s.inf_avg.toFixed(2)} µs · budget 1000 µs`;
+  $('inf-n').textContent = s.sim ? 'measured on QNX only' : s.inf_avg < 0 ? 'no command this window' : `avg ${s.inf_avg.toFixed(2)} µs · budget 1000 µs`;
   const llmOn = s.load && s.llm;
   $('cmd').querySelectorAll('input, button').forEach(el => el.disabled = !llmOn);
   $('cmd-n').textContent = llmOn
@@ -501,6 +506,8 @@ function render() {
     ? 'Priority inheritance is off: the motor service keeps a fixed priority 5 whoever calls it. Nothing busy outranks it yet, so the robot still balances. Start the AI load.'
     : !high
     ? 'The controller runs at priority 8. Nothing busy outranks it yet, so it still balances. Start the AI load to see what a wrong priority costs.'
+    : s.sim
+    ? 'In your browser the plant and the controller are one JavaScript loop, 1,000 steps a second. On QNX they are separate processes: the plant publishes a tilt sample on /dev/imu every millisecond and the controller answers by message passing.'
     : 'The plant publishes a tilt sample on /dev/imu every millisecond; the controller reads it, computes the motor force and sends it back by QNX message passing.';
 
   drawChart('tilt', tiltHist, { min: 0, max: 45, ticks: [0, 10, 20, 30, 40], color: '#5aa9ff' });

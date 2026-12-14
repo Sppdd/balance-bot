@@ -1,0 +1,27 @@
+[
+ {
+  "name": "ai-load",
+  "title": "A language model on every CPU",
+  "seconds": 26.679
+ },
+ {
+  "name": "wrong-priority",
+  "title": "The wrong priority",
+  "seconds": 26.252
+ },
+ {
+  "name": "inheritance-off",
+  "title": "Priority inheritance off",
+  "seconds": 26.481
+ },
+ {
+  "name": "kill-controller",
+  "title": "Kill the controller",
+  "seconds": 24.311
+ },
+ {
+  "name": "talk",
+  "title": "Talk to it",
+  "seconds": 60.218
+ }
+]

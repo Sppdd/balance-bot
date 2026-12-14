@@ -7,7 +7,11 @@ any side, run the language model on every CPU beside it, kill its controller, gi
 priority, or turn off priority inheritance in the service it depends on, and watch what holds
 and what doesn't.
 
-**[▶ Demo video (2:22)](https://www.youtube.com/watch?v=DyZ9s6By5Ak)**, recorded on QNX 8.0 in QEMU.
+**[▶ Demo video (2:22)](https://www.youtube.com/watch?v=DyZ9s6By5Ak)**, recorded on QNX 8.0 in QEMU ·
+**[Try it in your browser](https://sppdd.github.io/balance-bot/)**, no install: shove the robot and load a faulty
+network (the physics, network and safety monitor ported to JavaScript and checked against the C code by
+`make port-test`), and play recordings made on QNX 8.0 of what needs QNX's scheduler: AI load on every
+CPU, the wrong priority, priority inheritance off, killing the controller and talking to it.
 
 ![The 3D dashboard: the robot rolls toward the window after the command "roll over to the window"; the language model's decision is shown under the command box; it runs at 183 tokens/s on 8 CPUs at priority 9 while the neural network balances the robot in 1-4 µs per decision at priority 40](docs/dashboard.jpg)
 

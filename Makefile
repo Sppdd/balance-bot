@@ -27,6 +27,14 @@ policy:
 test:
 	mkdir -p build && cc -O2 -Wall -o build/sim_test tests/sim_test.c -lm && ./build/sim_test
 
+# The online demo in docs/ (GitHub Pages): the dashboard with the robot ported to JavaScript and
+# the recordings from QNX. Check the port against the C code with `make port-test`.
+pages:
+	cp web/dashboard.html docs/index.html && cp web/sim.js web/demo.js src/policy_weights.h docs/ && touch docs/.nojekyll
+
+port-test:
+	mkdir -p build && cc -O2 -Wall -o build/port_ref tests/port_ref.c -lm && node tests/port_test.mjs
+
 clean:
 	rm -rf build
 
@@ -64,4 +72,4 @@ $(BUILD)/llmload: src/llmload.cpp src/protocol.h $(LLAMA_BUILD)/built | $(BUILD)
 	$(CXX) -std=gnu++17 $(CFLAGS) -I$(LLAMA)/include -I$(LLAMA)/ggml/include -o $@ $< $(LLAMA_LIBS) \
 	  -Wl,-Bstatic -lc++ -Wl,-Bdynamic -lm -lsocket
 
-.PHONY: all clean test llm llama-src policy
+.PHONY: all clean test llm llama-src policy pages port-test
